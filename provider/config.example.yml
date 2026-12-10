@@ -1,0 +1,24 @@
+listen: "127.0.0.1:8098"
+issuer: https://auth.example.com
+token_file: /run/secrets/identity-provider-grpc
+authentication: true
+
+# Required for a listener outside loopback. Core trusts the system CA roots.
+# tls:
+#   certificate_file: /run/secrets/identity-provider-cert.pem
+#   key_file: /run/secrets/identity-provider-key.pem
+
+# Optional administrative settings. Use a dedicated Zitadel service credential
+# and explicitly list the organizations this installation may administer.
+# management:
+#   provider: zitadel
+#   origin: https://auth.example.com
+#   token_file: /run/secrets/zitadel-settings-pat
+#   organization_ids: ["10000002"]
+#   allow_instance_settings: false
+#   login_redirect_origins: ["https://console.example.com"]
+
+# Optional directory connector. Provisioning needs explicit opt-in.
+# directory:
+#   token_file: /run/secrets/zitadel-directory-pat
+#   allow_provisioning: false

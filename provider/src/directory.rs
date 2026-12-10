@@ -1,0 +1,378 @@
+use std::{
+    io::Read as _,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use reqwest::{Client, Method, StatusCode, header::HeaderValue};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use url::Url;
+use wire::identity::{DirectoryMember, ExternalOrganization, MemberPage, OrganizationPage};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryConfig {
+    pub token_file: PathBuf,
+    #[serde(default)]
+    pub allow_provisioning: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryError {
+    Invalid,
+    NotFound,
+    Forbidden,
+    Conflict,
+    Unavailable,
+    Uncertain,
+    Protocol,
+}
+
+#[derive(Clone)]
+pub struct Directory {
+    origin: Url,
+    token: HeaderValue,
+    client: Client,
+    provision: bool,
+}
+
+impl Directory {
+    pub fn open(origin: Url, config: DirectoryConfig) -> anyhow::Result<Self> {
+        crate::check_zitadel_origin(&origin)?;
+        let token = private_token(&config.token_file)?;
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?;
+        Ok(Self {
+            origin,
+            token,
+            client,
+            provision: config.allow_provisioning,
+        })
+    }
+
+    pub fn can_provision(&self) -> bool {
+        self.provision
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        write: bool,
+    ) -> Result<Value, DirectoryError> {
+        let url = self
+            .origin
+            .join(path)
+            .map_err(|_| DirectoryError::Invalid)?;
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(reqwest::header::AUTHORIZATION, self.token.clone());
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let transport_failure = || {
+            if write {
+                DirectoryError::Uncertain
+            } else {
+                DirectoryError::Unavailable
+            }
+        };
+        let mut response = request.send().await.map_err(|_| transport_failure())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(match status {
+                StatusCode::NOT_FOUND => DirectoryError::NotFound,
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => DirectoryError::Forbidden,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                    DirectoryError::Invalid
+                }
+                StatusCode::CONFLICT => DirectoryError::Conflict,
+                _ => transport_failure(),
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| transport_failure())? {
+            if bytes.len() + chunk.len() > 1024 * 1024 {
+                return Err(transport_failure());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| {
+            if write {
+                DirectoryError::Uncertain
+            } else {
+                DirectoryError::Protocol
+            }
+        })
+    }
+
+    pub async fn list(&self, cursor: &str, limit: u32) -> Result<OrganizationPage, DirectoryError> {
+        let (offset, limit) = page(cursor, limit)?;
+        let response = self
+            .request(
+                Method::POST,
+                "/v2/organizations/_search",
+                Some(&json!({"query":{"offset":offset.to_string(),"limit":limit}})),
+                false,
+            )
+            .await?;
+        let items = result_items(&response)?;
+        let organizations = items
+            .iter()
+            .map(organization)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(OrganizationPage {
+            organizations,
+            next_cursor: next_cursor(offset, limit, items.len()),
+        })
+    }
+
+    pub async fn get(&self, external_id: &str) -> Result<ExternalOrganization, DirectoryError> {
+        if !safe_id(external_id) {
+            return Err(DirectoryError::Invalid);
+        }
+        let response = self
+            .request(
+                Method::POST,
+                "/v2/organizations/_search",
+                Some(&json!({"query":{"limit":2},"queries":[{"idQuery":{"id":external_id}}]})),
+                false,
+            )
+            .await?;
+        match result_items(&response)? {
+            [] => Err(DirectoryError::NotFound),
+            [item] if item["id"] == external_id => organization(item),
+            _ => Err(DirectoryError::Protocol),
+        }
+    }
+
+    pub async fn ensure(
+        &self,
+        provisioning_key: &str,
+        name: &str,
+    ) -> Result<ExternalOrganization, DirectoryError> {
+        if !self.provision {
+            return Err(DirectoryError::Forbidden);
+        }
+        let name = name.trim();
+        if !safe_id(provisioning_key)
+            || name.is_empty()
+            || name.chars().count() > 200
+            || name.chars().any(char::is_control)
+        {
+            return Err(DirectoryError::Invalid);
+        }
+        let external_id = provisioned_id(self.origin.as_str(), provisioning_key);
+        match self.get(&external_id).await {
+            Ok(existing) => return match_name(existing, name),
+            Err(DirectoryError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let result = self
+            .request(
+                Method::POST,
+                "/v2/organizations",
+                Some(&json!({"organizationId":external_id,"name":name})),
+                true,
+            )
+            .await;
+        match &result {
+            Ok(response) if response["organizationId"] != external_id => {
+                return Err(DirectoryError::Uncertain);
+            }
+            Ok(_) | Err(DirectoryError::Conflict | DirectoryError::Uncertain) => {}
+            Err(error) => return Err(*error),
+        }
+        // Query by the exact ID even if the provider lost its response. A
+        // display-name match never authorizes linking a different organization.
+        for delay in [0, 100, 250] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if let Ok(existing) = self.get(&external_id).await {
+                return match_name(existing, name);
+            }
+        }
+        if result == Err(DirectoryError::Conflict) {
+            return Err(DirectoryError::Conflict);
+        }
+        Err(DirectoryError::Uncertain)
+    }
+
+    pub async fn account(&self, subject: &str) -> Result<DirectoryMember, DirectoryError> {
+        if !safe_id(subject) {
+            return Err(DirectoryError::Invalid);
+        }
+        let response = self
+            .request(Method::GET, &format!("/v2/users/{subject}"), None, false)
+            .await?;
+        let user = &response["user"];
+        if user["userId"] != subject {
+            return Err(DirectoryError::Protocol);
+        }
+        member(user).ok_or(DirectoryError::NotFound)
+    }
+
+    pub async fn members(
+        &self,
+        external_id: &str,
+        cursor: &str,
+        limit: u32,
+    ) -> Result<MemberPage, DirectoryError> {
+        if !safe_id(external_id) {
+            return Err(DirectoryError::Invalid);
+        }
+        let (offset, limit) = page(cursor, limit)?;
+        let response = self
+            .request(
+                Method::POST,
+                "/v2/users",
+                Some(&json!({"query":{"offset":offset.to_string(),"limit":limit},
+                "queries":[{"organizationIdQuery":{"organizationId":external_id}}]})),
+                false,
+            )
+            .await?;
+        let items = result_items(&response)?;
+        if items
+            .iter()
+            .any(|user| user["details"]["resourceOwner"] != external_id)
+        {
+            return Err(DirectoryError::Protocol);
+        }
+        Ok(MemberPage {
+            members: items.iter().filter_map(member).collect(),
+            next_cursor: next_cursor(offset, limit, items.len()),
+        })
+    }
+}
+
+pub(crate) fn private_token(path: &Path) -> anyhow::Result<HeaderValue> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0,
+        "provider credential file must be private and owned by the service user"
+    );
+    let mut secret = String::new();
+    file.take(4097).read_to_string(&mut secret)?;
+    let secret = secret.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(
+        (32..=4096).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid provider credential"
+    );
+    let mut token = HeaderValue::from_str(&format!("Bearer {secret}"))?;
+    token.set_sensitive(true);
+    Ok(token)
+}
+
+fn safe_id(value: &str) -> bool {
+    (1..=200).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn page(cursor: &str, limit: u32) -> Result<(u64, u32), DirectoryError> {
+    let limit = if limit == 0 { 50 } else { limit };
+    if limit > 100 {
+        return Err(DirectoryError::Invalid);
+    }
+    let offset = if cursor.is_empty() {
+        0
+    } else {
+        cursor
+            .parse::<u64>()
+            .ok()
+            .filter(|offset| *offset <= i64::MAX as u64 - 100)
+            .ok_or(DirectoryError::Invalid)?
+    };
+    Ok((offset, limit))
+}
+
+fn next_cursor(offset: u64, limit: u32, length: usize) -> String {
+    if length == limit as usize {
+        (offset + u64::from(limit)).to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn result_items(data: &Value) -> Result<&[Value], DirectoryError> {
+    match data.get("result") {
+        None => Ok(&[]),
+        Some(items) => items
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or(DirectoryError::Protocol),
+    }
+}
+
+fn organization(data: &Value) -> Result<ExternalOrganization, DirectoryError> {
+    Ok(ExternalOrganization {
+        external_id: data["id"]
+            .as_str()
+            .filter(|id| safe_id(id))
+            .ok_or(DirectoryError::Protocol)?
+            .to_owned(),
+        name: data["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or(DirectoryError::Protocol)?
+            .to_owned(),
+        primary_domain: data["primaryDomain"].as_str().unwrap_or("").to_owned(),
+        active: data["state"] == "ORGANIZATION_STATE_ACTIVE",
+    })
+}
+
+fn member(data: &Value) -> Option<DirectoryMember> {
+    let human = data["human"].as_object()?;
+    let profile = human.get("profile")?;
+    let email = human.get("email");
+    Some(DirectoryMember {
+        subject: data["userId"].as_str().filter(|id| safe_id(id))?.to_owned(),
+        display_name: profile["displayName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        email: email
+            .and_then(|email| email["email"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        email_verified: email
+            .and_then(|email| email["isVerified"].as_bool())
+            .unwrap_or(false),
+        active: data["state"] == "USER_STATE_ACTIVE",
+    })
+}
+
+fn match_name(
+    existing: ExternalOrganization,
+    name: &str,
+) -> Result<ExternalOrganization, DirectoryError> {
+    if existing.name == name && existing.active {
+        Ok(existing)
+    } else {
+        Err(DirectoryError::Conflict)
+    }
+}
+
+fn provisioned_id(issuer: &str, key: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"spitzli-zitadel-organization-v1\0");
+    hash.update(issuer.as_bytes());
+    hash.update(b"\0");
+    hash.update(key.as_bytes());
+    let digest = hash.finalize();
+    let mut number = [0u8; 16];
+    number[4..].copy_from_slice(&digest[..12]);
+    format!("9{}", u128::from_be_bytes(number))
+}
