@@ -23,6 +23,10 @@ pub struct DirectoryConfig {
     pub allow_provisioning: bool,
     #[serde(default)]
     pub invitation_application_name: Option<String>,
+    /// HTTPS link in the invitation email, e.g. a Login V2 verify page. Zitadel
+    /// fills in {{.UserID}}, {{.Code}} and {{.OrgID}}.
+    #[serde(default)]
+    pub invitation_url_template: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,7 @@ pub struct Directory {
     client: Client,
     provision: bool,
     invitation_application_name: Option<String>,
+    invitation_url_template: Option<String>,
 }
 
 impl Directory {
@@ -60,6 +65,15 @@ impl Directory {
                 }),
             "organization invitations require an application name and provisioning permission"
         );
+        anyhow::ensure!(
+            config.invitation_url_template.as_ref().is_none_or(|template| {
+                config.invitation_application_name.is_some()
+                    && template.len() <= 500
+                    && template.contains("{{.Code}}")
+                    && Url::parse(template).is_ok_and(|url| url.scheme() == "https")
+            }),
+            "the invitation URL template must be an HTTPS URL with {{{{.Code}}}}"
+        );
         let token = private_token(&config.token_file)?;
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -73,6 +87,7 @@ impl Directory {
             client,
             provision: config.allow_provisioning,
             invitation_application_name: config.invitation_application_name,
+            invitation_url_template: config.invitation_url_template,
         })
     }
 
@@ -299,10 +314,14 @@ impl Directory {
             if email["isVerified"] == true {
                 return Err(DirectoryError::Conflict);
             }
+            let mut send = json!({"applicationName": application_name});
+            if let Some(template) = &self.invitation_url_template {
+                send["urlTemplate"] = json!(template);
+            }
             self.request(
                 Method::POST,
                 &format!("{path}/invite_code"),
-                Some(&json!({"sendCode":{"applicationName":application_name}})),
+                Some(&json!({"sendCode": send})),
                 true,
             )
             .await?;
@@ -528,4 +547,39 @@ fn provisioned_id(issuer: &str, key: &str) -> String {
     let mut number = [0u8; 16];
     number[4..].copy_from_slice(&digest[..12]);
     format!("9{}", u128::from_be_bytes(number))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn invitation_url_template_must_be_https_with_code() {
+        let dir = std::env::temp_dir().join(format!("zitadel-template-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("token");
+        std::fs::write(&token, "fixture-token-fixture-token-fixture-token").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let open = |template: Option<&str>, name: Option<&str>| {
+            Directory::open(
+                Url::parse("https://zitadel.example").unwrap(),
+                DirectoryConfig {
+                    token_file: token.clone(),
+                    allow_provisioning: true,
+                    invitation_application_name: name.map(Into::into),
+                    invitation_url_template: template.map(Into::into),
+                },
+            )
+            .map(|directory| directory.invitation_url_template)
+        };
+        let good = "https://login.example/ui/v2/login/verify?userId={{.UserID}}&code={{.Code}}&invite=true";
+        assert_eq!(open(Some(good), Some("App")).unwrap().as_deref(), Some(good));
+        assert!(open(None, Some("App")).unwrap().is_none());
+        assert!(open(Some("http://login.example/?code={{.Code}}"), Some("App")).is_err());
+        assert!(open(Some("https://login.example/verify"), Some("App")).is_err());
+        assert!(open(Some(good), None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

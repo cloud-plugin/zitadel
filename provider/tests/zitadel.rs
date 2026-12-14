@@ -41,6 +41,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             token_file: token_file.clone(),
             allow_provisioning: true,
             invitation_application_name: Some("Spitzli test".into()),
+            invitation_url_template: None,
         },
     )?;
     let management = IdentityManagement::open(ManagementConfig::Zitadel {
