@@ -7,8 +7,9 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use wire::{
     identity::{
-        AccountRef, ChangeSettingRequest, EnsureOrganizationRequest, ListMembersRequest,
-        ListOrganizationsRequest, OrganizationRef, SettingKey,
+        AccountRef, ChangeSettingRequest, DescribeRequest, EnsureOrganizationRequest,
+        InviteOrganizationAccountRequest, ListMembersRequest, ListOrganizationsRequest,
+        OrganizationRef, SettingKey,
     },
     provider_common::{PageRequest, RequestContext},
 };
@@ -39,6 +40,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         DirectoryConfig {
             token_file: token_file.clone(),
             allow_provisioning: true,
+            invitation_application_name: Some("Spitzli test".into()),
         },
     )?;
     let management = IdentityManagement::open(ManagementConfig::Zitadel {
@@ -140,6 +142,145 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                 .await?
                 .members
                 .is_empty()
+        );
+
+        plugin
+            .check_organization_account_invitations(DescribeRequest {})
+            .await
+            .context("invitation capability")?;
+        let invite = InviteOrganizationAccountRequest {
+            provisioning_key: "organization-invite-1234567890abcdef1234567890abcdef".into(),
+            organization_name: "Spitzli invitation acceptance".into(),
+            email: "invitation@example.test".into(),
+            given_name: "Lea".into(),
+            family_name: "Test".into(),
+            context: Some(context()),
+            send_invitation: false,
+        };
+        let prepared = plugin
+            .invite_organization_account(invite.clone())
+            .await
+            .context("prepare tenant invite")?;
+        assert_ne!(prepared.external_organization_id, home);
+        let invitee = plugin
+            .get_account(AccountRef {
+                subject: prepared.subject.clone(),
+            })
+            .await?;
+        assert_eq!(invitee.subject, prepared.subject);
+        assert_eq!(invitee.email, invite.email);
+        assert!(!invitee.email_verified);
+        assert_eq!(
+            plugin.invite_organization_account(invite.clone()).await?,
+            prepared
+        );
+        assert_eq!(
+            plugin
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    email: "different@example.test".into(),
+                    ..invite.clone()
+                })
+                .await,
+            Err(Error::Conflict)
+        );
+
+        let mailbox = url::Url::parse(&std::env::var("SPITZLI_IDENTITY_FIXTURE_MAILBOX")?)?;
+        assert_eq!(mailbox.host_str(), Some("127.0.0.1"));
+        assert_eq!(
+            plugin
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    send_invitation: true,
+                    ..invite.clone()
+                })
+                .await?,
+            prepared
+        );
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let mut delivered = false;
+        for _ in 0..50 {
+            let messages: Value = client
+                .get(mailbox.join("/api/v1/messages")?)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if let Some(message) = messages["messages"].as_array().and_then(|messages| {
+                messages
+                    .iter()
+                    .find(|mail| mail["To"][0]["Address"] == "invitation@example.test")
+            }) {
+                let id = message["ID"].as_str().context("missing message ID")?;
+                let mail: Value = client
+                    .get(mailbox.join(&format!("/api/v1/message/{id}"))?)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let body = mail["Text"]
+                    .as_str()
+                    .filter(|body| !body.is_empty())
+                    .or_else(|| mail["HTML"].as_str())
+                    .context("invite mail body missing")?;
+                let body = body.replace("&amp;", "&");
+                let (link, code) = body
+                    .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '(' | ')'))
+                    .filter_map(|part| url::Url::parse(part).ok())
+                    .filter(|url| url.origin().ascii_serialization() == issuer)
+                    .find_map(|url| {
+                        url.query_pairs()
+                            .find(|(key, _)| key == "code")
+                            .map(|(_, code)| code.into_owned())
+                            .map(|code| (url, code))
+                    })
+                    .context("missing local invitation link")?;
+                assert!(link.path().starts_with("/ui/login/"));
+                let response = client
+                    .post(format!(
+                        "{issuer}/v2/users/{}/invite_code/verify",
+                        prepared.subject
+                    ))
+                    .bearer_auth(
+                        std::fs::read_to_string(std::env::var(
+                            "SPITZLI_IDENTITY_FIXTURE_TOKEN_FILE",
+                        )?)?
+                        .trim(),
+                    )
+                    .json(&serde_json::json!({"verificationCode": code}))
+                    .send()
+                    .await?;
+                assert!(
+                    response.status().is_success(),
+                    "verify invitation returned {}",
+                    response.status()
+                );
+
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(
+            delivered,
+            "Zitadel did not deliver the organization invitation"
+        );
+        assert!(
+            plugin
+                .get_account(AccountRef {
+                    subject: prepared.subject
+                })
+                .await?
+                .email_verified
+        );
+        assert_eq!(
+            plugin
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    send_invitation: true,
+                    ..invite
+                })
+                .await,
+            Err(Error::Conflict)
         );
 
         let key = SettingKey {

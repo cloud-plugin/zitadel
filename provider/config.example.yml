@@ -22,3 +22,4 @@ authentication: true
 # directory:
 #   token_file: /run/secrets/zitadel-directory-pat
 #   allow_provisioning: false
+#   invitation_application_name: Pachtify360 # Enables customer invitations; an active mail provider is required.

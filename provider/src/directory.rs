@@ -10,7 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
-use wire::identity::{DirectoryMember, ExternalOrganization, MemberPage, OrganizationPage};
+use wire::identity::{
+    DirectoryMember, ExternalOrganization, InviteOrganizationAccountRequest, MemberPage,
+    OrganizationAccountInvitation, OrganizationPage,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +21,8 @@ pub struct DirectoryConfig {
     pub token_file: PathBuf,
     #[serde(default)]
     pub allow_provisioning: bool,
+    #[serde(default)]
+    pub invitation_application_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,11 +42,24 @@ pub struct Directory {
     token: HeaderValue,
     client: Client,
     provision: bool,
+    invitation_application_name: Option<String>,
 }
 
 impl Directory {
     pub fn open(origin: Url, config: DirectoryConfig) -> anyhow::Result<Self> {
         crate::check_zitadel_origin(&origin)?;
+        anyhow::ensure!(
+            config
+                .invitation_application_name
+                .as_ref()
+                .is_none_or(|name| {
+                    config.allow_provisioning
+                        && (1..=100).contains(&name.len())
+                        && name.trim() == name
+                        && !name.chars().any(char::is_control)
+                }),
+            "organization invitations require an application name and provisioning permission"
+        );
         let token = private_token(&config.token_file)?;
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -54,6 +72,7 @@ impl Directory {
             token,
             client,
             provision: config.allow_provisioning,
+            invitation_application_name: config.invitation_application_name,
         })
     }
 
@@ -204,6 +223,86 @@ impl Directory {
             return Err(DirectoryError::Conflict);
         }
         Err(DirectoryError::Uncertain)
+    }
+
+    pub fn can_invite(&self) -> bool {
+        self.invitation_application_name.is_some()
+    }
+
+    pub async fn invite_account(
+        &self,
+        input: &InviteOrganizationAccountRequest,
+    ) -> Result<OrganizationAccountInvitation, DirectoryError> {
+        let application_name = self
+            .invitation_application_name
+            .as_ref()
+            .ok_or(DirectoryError::Forbidden)?;
+        let key = &input.provisioning_key;
+        // The prefix separates these account IDs from provisioned organization IDs.
+        let subject = format!("85{}", provisioned_id(self.origin.as_str(), key));
+        let organization = self.ensure(key, &input.organization_name).await?;
+        let organization_id = organization.external_id;
+        let path = format!("/v2/users/{subject}");
+        let mut existing = self.request(Method::GET, &path, None, false).await;
+        if existing == Err(DirectoryError::NotFound) {
+            let created = self
+                .request(
+                    Method::POST,
+                    "/v2/users/new",
+                    Some(&json!({
+                        "organizationId": &organization_id,
+                        "userId": &subject,
+                        "human": {
+                            "profile": {"givenName": &input.given_name, "familyName": &input.family_name},
+                            "email": {"email": &input.email, "returnCode": {}},
+                        },
+                    })),
+                    true,
+                )
+                .await;
+            match created {
+                Ok(response) if response["id"] == subject => {}
+                Ok(_) => return Err(DirectoryError::Uncertain),
+                Err(DirectoryError::Conflict | DirectoryError::Uncertain) => {}
+                Err(error) => return Err(error),
+            }
+            // Read only the pinned subject after an ambiguous create response.
+            for delay in [0, 100, 250] {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                existing = self.request(Method::GET, &path, None, false).await;
+                if existing.is_ok() {
+                    break;
+                }
+            }
+        }
+        let existing = existing?;
+        let user = &existing["user"];
+        let email = &user["human"]["email"];
+        if user["userId"] != subject
+            || user["details"]["resourceOwner"] != organization_id
+            || email["email"] != input.email
+            || user["human"]["profile"]["givenName"] != input.given_name
+            || user["human"]["profile"]["familyName"] != input.family_name
+            || user["state"] != "USER_STATE_ACTIVE"
+        {
+            return Err(DirectoryError::Conflict);
+        }
+        if input.send_invitation {
+            if email["isVerified"] == true {
+                return Err(DirectoryError::Conflict);
+            }
+            self.request(
+                Method::POST,
+                &format!("{path}/invite_code"),
+                Some(&json!({"sendCode":{"applicationName":application_name}})),
+                true,
+            )
+            .await?;
+        }
+        Ok(OrganizationAccountInvitation {
+            external_organization_id: organization_id,
+            subject,
+        })
     }
 
     pub async fn account(&self, subject: &str) -> Result<DirectoryMember, DirectoryError> {

@@ -249,6 +249,34 @@ impl Provider for Zitadel {
         })
     }
 
+    fn check_organization_account_invitations(
+        &self,
+        _: wire::identity::DescribeRequest,
+    ) -> Call<'_, wire::identity::OrganizationAccountInvitationSupport> {
+        Box::pin(async move {
+            if !self.directory()?.can_invite() {
+                return Err(Error::Unsupported);
+            }
+            Ok(wire::identity::OrganizationAccountInvitationSupport {})
+        })
+    }
+
+    fn invite_organization_account(
+        &self,
+        input: wire::identity::InviteOrganizationAccountRequest,
+    ) -> Call<'_, wire::identity::OrganizationAccountInvitation> {
+        Box::pin(async move {
+            let context = input.context.as_ref().ok_or(Error::Invalid)?;
+            let result = self.directory()?.invite_account(&input).await;
+            tracing::info!(
+                request_id = context.request_id,
+                accepted = result.is_ok(),
+                "Zitadel tenant invitation requested"
+            );
+            Ok(result?)
+        })
+    }
+
     fn get_account(&self, input: AccountRef) -> Call<'_, DirectoryMember> {
         Box::pin(async move { Ok(self.directory()?.account(&input.subject).await?) })
     }
