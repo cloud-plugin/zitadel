@@ -166,7 +166,15 @@ impl Directory {
                 Some(&json!({"query":{"limit":2},"queries":[{"idQuery":{"id":external_id}}]})),
                 false,
             )
-            .await?;
+            .await
+            // A missing search endpoint is not evidence that the organization is absent.
+            .map_err(|error| match error {
+                DirectoryError::NotFound => DirectoryError::Protocol,
+                error => error,
+            })?;
+        if response.get("result").is_none() && !response["details"].is_object() {
+            return Err(DirectoryError::Protocol);
+        }
         match result_items(&response)? {
             [] => Err(DirectoryError::NotFound),
             [item] if item["id"] == external_id => organization(item),
@@ -311,10 +319,11 @@ impl Directory {
         &self,
         provisioning_key: &str,
     ) -> Result<OrganizationAccountRemoval, DirectoryError> {
-        if !self.provision {
+        // Only organizations created by invitations can be removed.
+        if !self.provision || !self.can_invite() {
             return Err(DirectoryError::Forbidden);
         }
-        if !safe_id(provisioning_key) {
+        if !safe_id(provisioning_key) || !provisioning_key.starts_with("organization-invite-") {
             return Err(DirectoryError::Invalid);
         }
         let external_id = provisioned_id(self.origin.as_str(), provisioning_key);
