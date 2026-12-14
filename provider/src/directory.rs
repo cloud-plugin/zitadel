@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use wire::identity::{
     DirectoryMember, ExternalOrganization, InviteOrganizationAccountRequest, MemberPage,
-    OrganizationAccountInvitation, OrganizationPage,
+    OrganizationAccountInvitation, OrganizationAccountRemoval, OrganizationPage,
 };
 
 #[derive(Deserialize)]
@@ -303,6 +303,51 @@ impl Directory {
             external_organization_id: organization_id,
             subject,
         })
+    }
+
+    /// Removes only the organization derived from this provisioning key.
+    /// Zitadel deletes the organization's accounts with it.
+    pub async fn remove_account(
+        &self,
+        provisioning_key: &str,
+    ) -> Result<OrganizationAccountRemoval, DirectoryError> {
+        if !self.provision {
+            return Err(DirectoryError::Forbidden);
+        }
+        if !safe_id(provisioning_key) {
+            return Err(DirectoryError::Invalid);
+        }
+        let external_id = provisioned_id(self.origin.as_str(), provisioning_key);
+        let removed = match self.get(&external_id).await {
+            Err(DirectoryError::NotFound) => false,
+            Err(error) => return Err(error),
+            Ok(_) => {
+                match self
+                    .request(
+                        Method::DELETE,
+                        &format!("/v2/organizations/{external_id}"),
+                        None,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(_) | Err(DirectoryError::NotFound | DirectoryError::Uncertain) => {}
+                    Err(error) => return Err(error),
+                }
+                true
+            }
+        };
+        // Confirm by exact ID, also after an ambiguous delete response.
+        for delay in [0, 100, 250, 500] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if self.get(&external_id).await == Err(DirectoryError::NotFound) {
+                return Ok(OrganizationAccountRemoval {
+                    external_organization_id: external_id,
+                    removed,
+                });
+            }
+        }
+        Err(DirectoryError::Uncertain)
     }
 
     pub async fn account(&self, subject: &str) -> Result<DirectoryMember, DirectoryError> {

@@ -277,6 +277,29 @@ impl Provider for Zitadel {
         })
     }
 
+    fn remove_organization_account(
+        &self,
+        input: wire::identity::RemoveOrganizationAccountRequest,
+    ) -> Call<'_, wire::identity::OrganizationAccountRemoval> {
+        Box::pin(async move {
+            let context = input.context.as_ref().ok_or(Error::Invalid)?;
+            let result = self
+                .directory()?
+                .remove_account(&input.provisioning_key)
+                .await;
+            tracing::info!(
+                request_id = context.request_id,
+                outcome = match &result {
+                    Ok(removal) if removal.removed => "removed",
+                    Ok(_) => "absent",
+                    Err(_) => "failed",
+                },
+                "Zitadel tenant organization removal requested"
+            );
+            Ok(result?)
+        })
+    }
+
     fn get_account(&self, input: AccountRef) -> Call<'_, DirectoryMember> {
         Box::pin(async move { Ok(self.directory()?.account(&input.subject).await?) })
     }

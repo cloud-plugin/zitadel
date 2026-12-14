@@ -1134,7 +1134,7 @@ checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
 [[package]]
 name = "provider"
 version = "0.1.0"
-source = "git+https://github.com/cloud-plugin/sdk.git?rev=f36b060fba29745fb39dc8a8dd2155020a189fad#f36b060fba29745fb39dc8a8dd2155020a189fad"
+source = "git+https://github.com/cloud-plugin/sdk.git?rev=89a2124f583756ecd35cf82e5f493b92a865552c#89a2124f583756ecd35cf82e5f493b92a865552c"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2271,7 +2271,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "wire"
 version = "0.1.0"
-source = "git+https://github.com/cloud-plugin/sdk.git?rev=f36b060fba29745fb39dc8a8dd2155020a189fad#f36b060fba29745fb39dc8a8dd2155020a189fad"
+source = "git+https://github.com/cloud-plugin/sdk.git?rev=89a2124f583756ecd35cf82e5f493b92a865552c#89a2124f583756ecd35cf82e5f493b92a865552c"
 dependencies = [
  "pbjson",
  "pbjson-build",

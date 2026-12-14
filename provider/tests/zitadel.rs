@@ -9,7 +9,7 @@ use wire::{
     identity::{
         AccountRef, ChangeSettingRequest, DescribeRequest, EnsureOrganizationRequest,
         InviteOrganizationAccountRequest, ListMembersRequest, ListOrganizationsRequest,
-        OrganizationRef, SettingKey,
+        OrganizationRef, RemoveOrganizationAccountRequest, SettingKey,
     },
     provider_common::{PageRequest, RequestContext},
 };
@@ -268,7 +268,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert!(
             plugin
                 .get_account(AccountRef {
-                    subject: prepared.subject
+                    subject: prepared.subject.clone()
                 })
                 .await?
                 .email_verified
@@ -277,11 +277,41 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             plugin
                 .invite_organization_account(InviteOrganizationAccountRequest {
                     send_invitation: true,
-                    ..invite
+                    ..invite.clone()
                 })
                 .await,
             Err(Error::Conflict)
         );
+
+        let removal = RemoveOrganizationAccountRequest {
+            provisioning_key: invite.provisioning_key.clone(),
+            context: Some(context()),
+        };
+        let removed = plugin
+            .remove_organization_account(removal.clone())
+            .await
+            .context("remove tenant organization")?;
+        assert!(removed.removed);
+        assert_eq!(
+            removed.external_organization_id,
+            prepared.external_organization_id
+        );
+        assert_eq!(
+            plugin
+                .get_account(AccountRef {
+                    subject: prepared.subject.clone()
+                })
+                .await,
+            Err(Error::NotFound)
+        );
+        // Idempotent; the home organization is untouched.
+        assert!(!plugin.remove_organization_account(removal).await?.removed);
+        plugin
+            .get_organization(OrganizationRef {
+                external_id: home.clone(),
+            })
+            .await
+            .context("home organization survives removal")?;
 
         let key = SettingKey {
             scope: home,
