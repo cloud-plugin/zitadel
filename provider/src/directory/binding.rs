@@ -1,110 +1,23 @@
-//! Keep the input reservation independent of Zitadel's delayed projections.
-use std::{
-    fs::{self, File},
-    io::{ErrorKind, Write},
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+//! Stateless invitation identifiers and authenticated input digests.
+use std::path::Path;
 
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use uuid::Uuid;
 
-use super::{DirectoryError, INVITED_ACCOUNT, INVITED_ORGANIZATION, numeric_id, private_secret};
+use super::{INVITED_ACCOUNT, INVITED_ORGANIZATION, numeric_id, private_secret};
 
-pub(super) struct Store {
+pub(super) struct DerivationKey {
     secret: String,
-    root: PathBuf,
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
-pub(super) enum Phase {
-    Reserved,
-    Created,
-    Marked,
-    Removed,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct Binding {
-    pub inputs: String,
-    pub generation: String,
-    pub phase: Phase,
-}
-
-impl Binding {
-    pub fn reserve(inputs: String) -> Self {
-        Self {
-            inputs,
-            generation: Uuid::new_v4().to_string(),
-            phase: Phase::Reserved,
-        }
-    }
-}
-
-impl Store {
-    pub fn open(
-        secret: &Path,
-        root: PathBuf,
-        token: &reqwest::header::HeaderValue,
-    ) -> anyhow::Result<Self> {
-        let metadata = fs::metadata(&root)?;
+impl DerivationKey {
+    pub fn open(secret: &Path, token: &reqwest::header::HeaderValue) -> anyhow::Result<Self> {
+        let secret = private_secret(secret)?;
         anyhow::ensure!(
-            metadata.is_dir()
-                && metadata.uid() == rustix::process::geteuid().as_raw()
-                && metadata.mode() & 0o077 == 0,
-            "invitation state directory must be private and owned by the service user"
-        );
-        let store = Self {
-            secret: private_secret(secret)?,
-            root,
-        };
-        anyhow::ensure!(
-            token.as_bytes().strip_prefix(b"Bearer ") != Some(store.secret.as_bytes()),
+            token.as_bytes().strip_prefix(b"Bearer ") != Some(secret.as_bytes()),
             "invitation secret must differ from the directory credential"
         );
-        tempfile::NamedTempFile::new_in(&store.root)?;
-        Ok(store)
-    }
-
-    // Serialize across processes using the same volume, including after a
-    // restart. Opening the directory separately gives each call its own lock.
-    pub async fn lock(&self) -> Result<File, DirectoryError> {
-        let file = File::open(&self.root).map_err(|_| DirectoryError::Unavailable)?;
-        for _ in 0..200 {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    tokio::time::sleep(Duration::from_millis(25)).await
-                }
-                Err(_) => return Err(DirectoryError::Unavailable),
-            }
-        }
-        Err(DirectoryError::Unavailable)
-    }
-
-    pub fn read(&self, id: &str) -> Result<Option<Binding>, DirectoryError> {
-        match fs::read(self.root.join(id)) {
-            Ok(data) => serde_json::from_slice(&data)
-                .map(Some)
-                .map_err(|_| DirectoryError::Uncertain),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(DirectoryError::Uncertain),
-        }
-    }
-
-    // Both the contents and the rename must survive a crash before proceeding.
-    pub fn save(&self, id: &str, binding: &Binding) -> Result<(), DirectoryError> {
-        let write = || -> std::io::Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
-            file.write_all(&serde_json::to_vec(binding)?)?;
-            file.as_file().sync_all()?;
-            file.persist(self.root.join(id))?;
-            File::open(&self.root)?.sync_all()
-        };
-        write().map_err(|_| DirectoryError::Uncertain)
+        Ok(Self { secret })
     }
 
     fn mac(&self, parts: &[&str]) -> Hmac<Sha256> {
@@ -127,26 +40,56 @@ impl Store {
         )
     }
 
-    pub fn inputs(&self, issuer: &str, key: &str, fields: [&str; 4]) -> String {
-        let [name, email, given, family] = fields;
-        hex::encode(
-            self.mac(&["inputs-v1", issuer, key, name, email, given, family])
-                .finalize()
-                .into_bytes(),
-        )
-    }
-
-    pub fn subject(&self, issuer: &str, key: &str, inputs: &str) -> String {
+    pub fn subject(&self, issuer: &str, key: &str) -> String {
         numeric_id(
             '7',
             &self
-                .mac(&[INVITED_ACCOUNT, issuer, key, inputs])
+                .mac(&[INVITED_ACCOUNT, issuer, key])
                 .finalize()
                 .into_bytes(),
         )
     }
 
-    pub fn marker(&self, key: &str, id: &str, binding: &Binding) -> Hmac<Sha256> {
-        self.mac(&["marker-v1", key, id, &binding.inputs, &binding.generation])
+    pub fn inputs(&self, issuer: &str, key: &str, fields: [&str; 4]) -> String {
+        let [name, email, given, family] = fields;
+        hex::encode(
+            self.mac(&[
+                "inputs-v1",
+                issuer,
+                key,
+                name,
+                &email.to_ascii_lowercase(),
+                given,
+                family,
+            ])
+            .finalize()
+            .into_bytes(),
+        )
+    }
+
+    // Carry the digest alongside its MAC so that a different authentic
+    // binding can be distinguished from arbitrary tenant-written metadata.
+    pub fn marker(&self, key: &str, id: &str, inputs: &str) -> Vec<u8> {
+        let mut bytes = inputs.as_bytes().to_vec();
+        bytes.extend(
+            self.mac(&["marker-v2", key, id, inputs])
+                .finalize()
+                .into_bytes(),
+        );
+        bytes
+    }
+
+    pub fn authenticated_inputs<'a>(
+        &self,
+        key: &str,
+        id: &str,
+        value: &'a [u8],
+    ) -> Option<&'a str> {
+        let (digest, tag) = value.split_at_checked(64)?;
+        let inputs = std::str::from_utf8(digest).ok()?;
+        self.mac(&["marker-v2", key, id, inputs])
+            .verify_slice(tag)
+            .ok()?;
+        Some(inputs)
     }
 }

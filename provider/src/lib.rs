@@ -74,7 +74,6 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
         .map(|mut settings| {
             settings.token_file = root.join(settings.token_file);
             settings.invitation_secret_file = settings.invitation_secret_file.map(|p| root.join(p));
-            settings.invitation_state_dir = settings.invitation_state_dir.map(|p| root.join(p));
             directory::Directory::open(origin, settings)
         })
         .transpose()?;

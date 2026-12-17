@@ -9,8 +9,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use binding::{Binding, Phase, Store};
-use hmac::Mac;
+use binding::DerivationKey;
 use reqwest::{Client, Method, StatusCode, header::HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,7 +29,6 @@ pub struct DirectoryConfig {
     #[serde(default)]
     pub invitation_application_name: Option<String>,
     pub invitation_secret_file: Option<PathBuf>,
-    pub invitation_state_dir: Option<PathBuf>,
     /// HTTPS link in the invitation email, e.g. a Login V2 verify page. It
     /// must contain {{.UserID}}, {{.Code}} and {{.OrgID}}, which Zitadel fills
     /// in, and fit Zitadel's limit of 200 characters.
@@ -57,6 +55,7 @@ const ORGANIZATION: &str = "spitzli-zitadel-organization-v1";
 const INVITED_ORGANIZATION: &str = "spitzli-zitadel-invitation-organization-v1";
 const INVITED_ACCOUNT: &str = "spitzli-zitadel-invitation-account-v1";
 const MARKER: &str = "spitzli.invitation.";
+static INVITATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const USERS: &str = "/v2/users";
 
 #[derive(Clone)]
@@ -67,9 +66,7 @@ pub struct Directory {
     provision: bool,
     invitation_application_name: Option<String>,
     invitation_url_template: Option<String>,
-    invitations: Option<Arc<Store>>,
-    #[cfg(test)]
-    fixture: Option<Arc<tempfile::TempDir>>,
+    invitations: Option<Arc<DerivationKey>>,
 }
 
 impl Directory {
@@ -107,12 +104,11 @@ impl Directory {
         let invitations = match (
             config.invitation_application_name.is_some(),
             config.invitation_secret_file,
-            config.invitation_state_dir,
         ) {
-            (false, None, None) => None,
-            (true, Some(secret), Some(root)) => Some(Arc::new(Store::open(&secret, root, &token)?)),
+            (false, None) => None,
+            (true, Some(secret)) => Some(Arc::new(DerivationKey::open(&secret, &token)?)),
             _ => anyhow::bail!(
-                "invitations require application name, invitation_secret_file and invitation_state_dir together"
+                "invitations require application name and invitation_secret_file together"
             ),
         };
         let client = Client::builder()
@@ -129,8 +125,6 @@ impl Directory {
             invitation_application_name: config.invitation_application_name,
             invitation_url_template: config.invitation_url_template,
             invitations,
-            #[cfg(test)]
-            fixture: None,
         })
     }
 
@@ -327,16 +321,9 @@ impl Directory {
 
     /// Prepares an organization and its first account for an invitation key.
     ///
-    /// Zitadel does not keep emails unique: the same address can belong to
-    /// accounts in any number of organizations, and there is no atomic
-    /// "create unless the email exists". So the account always gets its own
-    /// key-derived ID (an existing account is never reused), the email is
-    /// searched across the instance before and again after the account is
-    /// created, and an invitation that meets a duplicate before it was
-    /// accepted is withdrawn. What remains is the window in which two writers
-    /// both search before either account is visible to the other. Calls
-    /// sharing the state directory are serialized, and every later call for
-    /// the invitation repeats the search.
+    /// Only the two keyed IDs identify our objects. Core persists the original
+    /// inputs for retries. A signed marker detects inconsistent retries while
+    /// visible, but is neither necessary nor sufficient to authorize deletion.
     pub async fn invite_account(
         &self,
         input: &InviteOrganizationAccountRequest,
@@ -358,10 +345,10 @@ impl Directory {
             return Err(DirectoryError::Invalid);
         }
         let issuer = self.origin.as_str();
-        let store = self.invitations.as_ref().ok_or(DirectoryError::Forbidden)?;
-        let organization_id = store.organization(issuer, key);
-        let inputs = store.inputs(issuer, key, [name, email, given, family]);
-        let subject = store.subject(issuer, key, &inputs);
+        let derivation = self.invitations.as_ref().ok_or(DirectoryError::Forbidden)?;
+        let organization_id = derivation.organization(issuer, key);
+        let inputs = derivation.inputs(issuer, key, [name, email, given, family]);
+        let subject = derivation.subject(issuer, key);
         let invitation = OrganizationAccountInvitation {
             external_organization_id: organization_id.clone(),
             subject: subject.clone(),
@@ -388,83 +375,81 @@ impl Directory {
             }
         };
         let email_query = || json!({"emailQuery":{"emailAddress":email,"method":"TEXT_QUERY_METHOD_EQUALS_IGNORE_CASE"}});
-        let _serialized = store.lock().await?;
-        let prior = store.read(&organization_id)?;
-        if prior.as_ref().is_some_and(|b| b.inputs != inputs) {
-            return Err(DirectoryError::Conflict);
-        }
-        let unconfirmed = prior.as_ref().is_some_and(|b| b.phase == Phase::Reserved);
-        let mut binding = prior
-            .filter(|b| b.phase != Phase::Removed)
-            .unwrap_or_else(|| Binding::reserve(inputs));
+        let _serialized = INVITATION_LOCK.lock().await;
         let path = format!("{USERS}/{subject}");
         let mut account = match self.request(Method::GET, &path, None, false).await {
             Ok(found) => Some(found),
             Err(DirectoryError::NotFound) => None,
             Err(error) => return Err(error),
         };
-        let mut organization = self.get(&organization_id).await;
-        if binding.phase != Phase::Reserved {
-            for delay in [100, 250, 500] {
-                if organization != Err(DirectoryError::NotFound) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(delay)).await;
-                organization = self.get(&organization_id).await;
-            }
-        }
+        let organization = if account.is_some() {
+            // The account can become visible before its organization.
+            self.wait_for_organization(&organization_id).await
+        } else {
+            self.get(&organization_id).await
+        };
         match organization {
             Ok(org) => {
-                if unconfirmed {
+                let marked = self
+                    .has_marker(derivation, key, &organization_id, &inputs)
+                    .await?;
+                if !org.active
+                    || org.name != name
+                    || self
+                        .others(members_query(&organization_id), &subject)
+                        .await?
+                {
                     return Err(DirectoryError::Uncertain);
                 }
-                if binding.phase == Phase::Reserved || !org.active {
-                    return Err(DirectoryError::Conflict);
-                }
-                if !self
-                    .has_marker(store, key, &organization_id, &binding)
-                    .await?
-                {
-                    // Only a recorded successful create can finish a missing
-                    // write. Never repair a marker lost after account setup.
-                    if binding.phase != Phase::Created
-                        || org.name != name
-                        || account.is_some()
-                        || self.others(members_query(&organization_id), "").await?
-                    {
-                        return Err(DirectoryError::Conflict);
-                    }
-                    self.mark(store, key, &organization_id, &binding).await?;
+                if !marked {
+                    // The marker visibility wait may have outlasted the user
+                    // projection. Check the subject again before binding inputs.
+                    account = match self.request(Method::GET, &path, None, false).await {
+                        Ok(found) => {
+                            accepted(&found).map_err(|_| DirectoryError::Uncertain)?;
+                            Some(found)
+                        }
+                        Err(DirectoryError::NotFound) if account.is_none() => None,
+                        Err(DirectoryError::NotFound) => return Err(DirectoryError::Uncertain),
+                        Err(error) => return Err(error),
+                    };
+                    self.mark(derivation, key, &organization_id, &inputs)
+                        .await?;
                 }
             }
             Err(DirectoryError::NotFound) => {
-                if binding.phase != Phase::Reserved || account.is_some() {
+                if account.is_some() {
                     return Err(DirectoryError::Uncertain);
                 }
                 if self.others(email_query(), &subject).await? {
                     return Err(DirectoryError::Conflict);
                 }
-                store.save(&organization_id, &binding)?;
-                let response = self
+                let created = self
                     .request(
                         Method::POST,
                         "/v2/organizations",
                         Some(&json!({"organizationId":&organization_id,"name":name})),
                         true,
                     )
-                    .await?;
-                if response["organizationId"] != organization_id {
-                    return Err(DirectoryError::Uncertain);
+                    .await;
+                match created {
+                    Ok(response) if response["organizationId"] == organization_id => {}
+                    Ok(_) => return Err(DirectoryError::Uncertain),
+                    Err(DirectoryError::Conflict) => {
+                        // A previous attempt may have won while its ID was
+                        // still hidden. Retry if that ID has appeared.
+                        return Err(match self.wait_for_organization(&organization_id).await {
+                            Ok(_) => DirectoryError::Uncertain,
+                            Err(DirectoryError::NotFound) => DirectoryError::Conflict,
+                            Err(error) => error,
+                        });
+                    }
+                    Err(error) => return Err(error),
                 }
-                binding.phase = Phase::Created;
-                store.save(&organization_id, &binding)?;
-                self.mark(store, key, &organization_id, &binding).await?;
+                self.mark(derivation, key, &organization_id, &inputs)
+                    .await?;
             }
             Err(error) => return Err(error),
-        }
-        if binding.phase != Phase::Marked {
-            binding.phase = Phase::Marked;
-            store.save(&organization_id, &binding)?;
         }
         if account.is_none() {
             // Absence may be a lagging projection of an accepted account.
@@ -512,59 +497,44 @@ impl Directory {
         }
         // Existing, newly created and recovered accounts share one decision.
         let verified = accepted(account.as_ref().ok_or(DirectoryError::Uncertain)?)?;
-        let duplicate = self.others(email_query(), &subject).await?;
-        if !verified && (duplicate || input.send_invitation) {
-            if duplicate
-                && !self
-                    .has_marker(store, key, &organization_id, &binding)
-                    .await?
-            {
-                return Err(DirectoryError::Uncertain);
-            }
-            // Search may have raced acceptance. Re-read immediately before
-            // the first mutation and never treat a missing account as pending.
+        // A duplicate may race account creation. Leave all cleanup to Core's
+        // explicit remove operation, even when the account appears pending.
+        if self.others(email_query(), &subject).await? {
+            return Err(DirectoryError::Conflict);
+        }
+        if !verified && input.send_invitation {
+            // Acceptance can still race the send after this last read.
             let latest = self
                 .request(Method::GET, &path, None, false)
                 .await
                 .map_err(|_| DirectoryError::Uncertain)?;
             if !accepted(&latest)? {
-                if duplicate {
-                    self.request(Method::DELETE, &path, None, true).await?;
-                    if !self.others(members_query(&organization_id), "").await? {
-                        self.delete_organization(store, &organization_id, &mut binding)
-                            .await?;
-                    }
-                } else {
-                    let mut send = json!({"applicationName": application_name});
-                    if let Some(template) = &self.invitation_url_template {
-                        send["urlTemplate"] = json!(template);
-                    }
-                    self.request(
-                        Method::POST,
-                        &format!("{path}/invite_code"),
-                        Some(&json!({"sendCode": send})),
-                        true,
-                    )
-                    .await?;
+                let mut send = json!({"applicationName": application_name});
+                if let Some(template) = &self.invitation_url_template {
+                    send["urlTemplate"] = json!(template);
                 }
+                self.request(
+                    Method::POST,
+                    &format!("{path}/invite_code"),
+                    Some(&json!({"sendCode": send})),
+                    true,
+                )
+                .await?;
             }
-        }
-        if duplicate {
-            return Err(DirectoryError::Conflict);
         }
         Ok(invitation)
     }
 
     async fn has_marker(
         &self,
-        store: &Store,
+        derivation: &DerivationKey,
         key: &str,
         id: &str,
-        binding: &Binding,
+        inputs: &str,
     ) -> Result<bool, DirectoryError> {
         for delay in [0, 100, 250, 500] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            if self.marker_pages(store, key, id, binding).await? {
+            if self.marker_pages(derivation, key, id, inputs).await? {
                 return Ok(true);
             }
         }
@@ -573,14 +543,15 @@ impl Directory {
 
     async fn marker_pages(
         &self,
-        store: &Store,
+        derivation: &DerivationKey,
         key: &str,
         id: &str,
-        binding: &Binding,
+        inputs: &str,
     ) -> Result<bool, DirectoryError> {
         let path = format!("/v2/organizations/{id}/metadata/search");
         let mut offset = 0u64;
         let mut total = None;
+        let mut matched = false;
         let mut seen = std::collections::HashSet::new();
         loop {
             let query = json!({
@@ -611,23 +582,26 @@ impl Directory {
             for entry in entries {
                 let Some(metadata_key) = entry["key"].as_str().and_then(|k| k.strip_prefix(MARKER))
                 else {
-                    return Err(DirectoryError::Conflict);
+                    continue;
                 };
+                let Some(value) = entry["value"].as_str().and_then(|v| BASE64.decode(v).ok())
+                else {
+                    continue;
+                };
+                let Some(authenticated) = derivation.authenticated_inputs(key, id, &value) else {
+                    continue;
+                };
+                if authenticated != inputs {
+                    return Err(DirectoryError::Conflict);
+                }
                 if !seen.insert(metadata_key.to_owned()) {
                     return Err(DirectoryError::Uncertain);
                 }
-                let tag = entry["value"]
-                    .as_str()
-                    .and_then(|v| BASE64.decode(v).ok())
-                    .ok_or(DirectoryError::Conflict)?;
-                store
-                    .marker(key, id, binding)
-                    .verify_slice(&tag)
-                    .map_err(|_| DirectoryError::Conflict)?;
+                matched = true;
             }
             offset += entries.len() as u64;
             if offset == count {
-                return Ok(offset > 0);
+                return Ok(matched);
             }
             if entries.is_empty() || offset > count {
                 return Err(DirectoryError::Uncertain);
@@ -637,10 +611,10 @@ impl Directory {
 
     async fn mark(
         &self,
-        store: &Store,
+        derivation: &DerivationKey,
         key: &str,
         id: &str,
-        binding: &Binding,
+        inputs: &str,
     ) -> Result<(), DirectoryError> {
         // Zitadel can hide reused metadata keys after deletion.
         self.request(
@@ -648,7 +622,7 @@ impl Directory {
             &format!("/v2/organizations/{id}/metadata"),
             Some(&json!({"metadata":[{
                 "key":format!("{MARKER}{}",uuid::Uuid::new_v4()),
-                "value":BASE64.encode(store.marker(key,id,binding).finalize().into_bytes()),
+                "value":BASE64.encode(derivation.marker(key,id,inputs)),
             }]})),
             true,
         )
@@ -664,51 +638,42 @@ impl Directory {
         &self,
         provisioning_key: &str,
     ) -> Result<OrganizationAccountRemoval, DirectoryError> {
-        let store = self.invitations.as_ref().ok_or(DirectoryError::Forbidden)?;
+        let derivation = self.invitations.as_ref().ok_or(DirectoryError::Forbidden)?;
         if !invitation_key(provisioning_key) {
             return Err(DirectoryError::Invalid);
         }
-        let id = store.organization(self.origin.as_str(), provisioning_key);
-        let _serialized = store.lock().await?;
-        let prior = store.read(&id)?;
-        for delay in [0, 100, 250, 500] {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            match self.get(&id).await {
-                Ok(_) => {
-                    let mut binding = prior.ok_or(DirectoryError::Conflict)?;
-                    if !matches!(binding.phase, Phase::Marked | Phase::Created)
-                        || !self
-                            .has_marker(store, provisioning_key, &id, &binding)
-                            .await?
-                    {
-                        return Err(DirectoryError::Conflict);
-                    }
-                    self.delete_organization(store, &id, &mut binding).await?;
-                    return Ok(OrganizationAccountRemoval {
-                        external_organization_id: id,
-                        removed: true,
-                    });
-                }
-                Err(DirectoryError::NotFound) => {}
-                Err(error) => return Err(error),
+        let id = derivation.organization(self.origin.as_str(), provisioning_key);
+        let _serialized = INVITATION_LOCK.lock().await;
+        let removed = match self.wait_for_organization(&id).await {
+            Ok(_) => {
+                // Zitadel cascades organization deletion to its accounts.
+                self.delete_organization(&id).await?;
+                true
             }
-        }
-        // A negative projection alone cannot establish prior deletion.
-        if prior.is_some_and(|b| b.phase == Phase::Removed) {
-            return Ok(OrganizationAccountRemoval {
-                external_organization_id: id,
-                removed: false,
-            });
-        }
-        Err(DirectoryError::Uncertain)
+            Err(DirectoryError::NotFound) => false,
+            Err(error) => return Err(error),
+        };
+        Ok(OrganizationAccountRemoval {
+            external_organization_id: id,
+            removed,
+        })
     }
 
-    async fn delete_organization(
+    async fn wait_for_organization(
         &self,
-        store: &Store,
         id: &str,
-        binding: &mut Binding,
-    ) -> Result<(), DirectoryError> {
+    ) -> Result<ExternalOrganization, DirectoryError> {
+        for delay in [0, 100, 250, 500] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            match self.get(id).await {
+                Err(DirectoryError::NotFound) => continue,
+                result => return result,
+            }
+        }
+        Err(DirectoryError::NotFound)
+    }
+
+    async fn delete_organization(&self, id: &str) -> Result<(), DirectoryError> {
         self.request(
             Method::DELETE,
             &format!("/v2/organizations/{id}"),
@@ -720,8 +685,6 @@ impl Directory {
             DirectoryError::NotFound => DirectoryError::Uncertain,
             error => error,
         })?;
-        binding.phase = Phase::Removed;
-        store.save(id, binding)?;
         for delay in [0, 100, 250, 500] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
             if self.get(id).await == Err(DirectoryError::NotFound) {
@@ -974,20 +937,6 @@ mod tests {
     const EMAIL: &str = "anna@example.test";
 
     fn open(origin: &Url, name: Option<&str>, template: Option<&str>) -> anyhow::Result<Directory> {
-        let root = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let mut directory = open_at(origin, name, template, root.path())?;
-        directory.fixture = Some(Arc::new(root));
-        Ok(directory)
-    }
-
-    fn open_at(
-        origin: &Url,
-        name: Option<&str>,
-        template: Option<&str>,
-        root: &Path,
-    ) -> anyhow::Result<Directory> {
         let token = tempfile::NamedTempFile::new()?;
         std::fs::write(token.path(), "fixture-token-fixture-token-fixture-token")?;
         let secret = tempfile::NamedTempFile::new()?;
@@ -1000,7 +949,6 @@ mod tests {
                 invitation_application_name: name.map(Into::into),
                 invitation_url_template: template.map(Into::into),
                 invitation_secret_file: name.map(|_| secret.path().into()),
-                invitation_state_dir: name.map(|_| root.into()),
             },
         )
     }
@@ -1020,15 +968,10 @@ mod tests {
     /// The IDs an invitation must use for this key on this mock instance.
     fn derived(origin: &Url, key: &str) -> OrganizationAccountInvitation {
         let directory = open(origin, Some("App"), None).unwrap();
-        let store = directory.invitations.unwrap();
-        let inputs = store.inputs(
-            origin.as_str(),
-            key,
-            [&invite(key).organization_name, EMAIL, "Anna", "Muster"],
-        );
+        let derivation = directory.invitations.unwrap();
         OrganizationAccountInvitation {
-            external_organization_id: store.organization(origin.as_str(), key),
-            subject: store.subject(origin.as_str(), key, &inputs),
+            external_organization_id: derivation.organization(origin.as_str(), key),
+            subject: derivation.subject(origin.as_str(), key),
         }
     }
 
@@ -1221,26 +1164,36 @@ mod tests {
     async fn create_organization(State(mock): Shared, Json(body): Json<Value>) -> Reply {
         let id = body["organizationId"].as_str().unwrap().to_owned();
         let name = body["name"].as_str().unwrap().to_owned();
-        let mut mock = mock.lock().unwrap();
-        let lost = mock.fault("organization")?;
-        if mock.organizations.contains_key(&id) || mock.organizations.values().any(|n| *n == name) {
-            return Err(Status::CONFLICT);
+        let lost = {
+            let mut mock = mock.lock().unwrap();
+            let lost = mock.fault("organization")?;
+            if mock.organizations.contains_key(&id)
+                || mock.organizations.values().any(|n| *n == name)
+            {
+                return Err(Status::CONFLICT);
+            }
+            let lag = mock.lag;
+            mock.hidden.insert(id.clone(), lag);
+            mock.organizations.insert(id.clone(), name);
+            lost
+        };
+        if lost {
+            // Commit before stalling the response past the client timeout.
+            return std::future::pending().await;
         }
-        let lag = mock.lag;
-        mock.hidden.insert(id.clone(), lag);
-        mock.organizations.insert(id.clone(), name);
-        answer(lost, json!({"organizationId": id}))
+        Ok(Json(json!({"organizationId": id})))
     }
 
     async fn delete_organization(State(mock): Shared, Route(id): Route<String>) -> Reply {
         let mut mock = mock.lock().unwrap();
+        let lost = mock.fault("delete")?;
         mock.organizations.remove(&id).ok_or(Status::NOT_FOUND)?;
         for key in mock.metadata.remove(&id).unwrap_or_default().into_keys() {
             mock.stale.insert((id.clone(), key));
         }
         mock.users
             .retain(|_, user| user["details"]["resourceOwner"] != id);
-        Ok(Json(json!({})))
+        answer(lost, json!({}))
     }
 
     async fn set_metadata(
@@ -1536,65 +1489,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_email_withdraws_an_unaccepted_invitation() {
-        // A rival account appears between the search and the create.
-        let (state, _, directory) = zitadel().await;
+    async fn duplicate_email_never_triggers_cleanup() {
+        let (state, origin, directory) = zitadel().await;
         state.lock().unwrap().rival = true;
-        assert_eq!(
-            directory.invite_account(&invite(KEY)).await,
-            Err(DirectoryError::Conflict)
-        );
-        {
-            let mut mock = state.lock().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                directory.invite_account(&invite(KEY)).await,
+                Err(DirectoryError::Conflict)
+            );
+            let mock = state.lock().unwrap();
             assert_eq!(mock.creates, 1);
-            assert_eq!(mock.users.keys().collect::<Vec<_>>(), ["rival"]);
-            assert!(
-                mock.organizations.is_empty(),
-                "the fresh organization is removed"
-            );
-            assert!(mock.codes.is_empty(), "no code for a withdrawn account");
-            mock.rival = false;
-            mock.users.clear();
+            assert!(mock.users.contains_key("rival"));
+            assert!(mock.users.contains_key(&derived(&origin, KEY).subject));
+            assert_eq!(mock.organizations.len(), 1);
+            assert!(mock.codes.is_empty());
         }
-
-        // A duplicate that appears while the invitation is still pending.
-        let pending = directory.invite_account(&invite(KEY)).await.unwrap();
-        {
-            let mut mock = state.lock().unwrap();
-            mock.add_user("later", "elsewhere", EMAIL);
-            // Somebody else now lives in the invited organization.
-            mock.add_user(
-                "colleague",
-                &pending.external_organization_id,
-                "c@example.test",
-            );
-        }
+        assert!(directory.remove_account(KEY).await.unwrap().removed);
         assert_eq!(
-            directory.invite_account(&invite(KEY)).await,
-            Err(DirectoryError::Conflict)
+            state.lock().unwrap().users.keys().collect::<Vec<_>>(),
+            ["rival"]
         );
-        let mock = state.lock().unwrap();
-        assert!(!mock.users.contains_key(&pending.subject));
-        assert!(mock.users.contains_key("later") && mock.users.contains_key("colleague"));
-        assert!(
-            mock.organizations
-                .contains_key(&pending.external_organization_id),
-            "an organization with another account is kept"
-        );
-        assert_eq!(mock.codes.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_invitations_create_one_account() {
-        // The same key through two provider instances, sharing a durable state directory.
+        // Separate directory instances in this process share one mutex.
         let (state, origin, directory) = zitadel().await;
-        let other = open_at(
-            &origin,
-            Some("Spitzli Cloud"),
-            None,
-            directory.fixture.as_ref().unwrap().path(),
-        )
-        .unwrap();
+        let other = open(&origin, Some("Spitzli Cloud"), None).unwrap();
         let mut calls = tokio::task::JoinSet::new();
         for index in 0..8 {
             let directory = if index % 2 == 0 { &directory } else { &other }.clone();
@@ -1667,25 +1588,27 @@ mod tests {
             ..request.clone()
         };
 
-        // A reservation does not prove that this provider won the create.
-        let (state, _, directory) = zitadel().await;
+        // The write committed, but the client timed out. Resume after restart.
+        let (state, origin, mut directory) = zitadel().await;
+        directory.client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
         state.lock().unwrap().fail("organization", Fault::Lose);
         assert_eq!(
             directory.invite_account(&request).await,
             Err(DirectoryError::Uncertain)
         );
-        assert_eq!(
-            directory.invite_account(&other_email).await,
-            Err(DirectoryError::Conflict)
-        );
-        assert_eq!(
-            directory.invite_account(&request).await,
-            Err(DirectoryError::Uncertain)
-        );
         assert!(state.lock().unwrap().metadata.is_empty());
+        let restarted = open(&origin, Some("App"), None).unwrap();
+        assert_eq!(
+            restarted.invite_account(&request).await,
+            Ok(derived(&origin, KEY))
+        );
+        assert_eq!(state.lock().unwrap().creates, 1);
 
-        // Organization created, marker not written: unmarked and therefore
-        // not removable until the same inputs complete it.
+        // A missing marker can be repaired on an empty organization.
         let (state, origin, directory) = zitadel().await;
         let invited = derived(&origin, KEY);
         state
@@ -1701,10 +1624,6 @@ mod tests {
             assert_eq!((mock.organizations.len(), mock.creates), (1, 0));
             assert!(!mock.marked(&invited.external_organization_id));
         }
-        assert_eq!(
-            directory.remove_account(KEY).await,
-            Err(DirectoryError::Conflict)
-        );
         assert_eq!(
             directory.invite_account(&request).await,
             Ok(invited.clone())
@@ -1864,7 +1783,7 @@ mod tests {
         }
 
         // A removal right after the invitation waits for the organization
-        // and its marker instead of reporting "already gone" or "unmarked".
+        // instead of reporting it absent on the first negative projection.
         let (state, _, directory) = zitadel().await;
         state.lock().unwrap().lag = 1;
         directory.invite_account(&invite(KEY)).await.unwrap();
@@ -1904,7 +1823,6 @@ mod tests {
     #[tokio::test]
     async fn removal_requires_invitation_provenance() {
         let (state, origin, directory) = zitadel().await;
-        let store = directory.invitations.as_ref().unwrap();
 
         // Ordinary provisioning lives in another namespace.
         let staff = directory.ensure("spitzli-staff", "Staff").await.unwrap();
@@ -1924,42 +1842,16 @@ mod tests {
             Err(DirectoryError::Forbidden)
         );
 
-        // The derived ID without the marker, or with another key's marker.
-        let unmarked = store.organization(origin.as_str(), KEY);
-        let foreign = "customer-invite-foreign";
-        let mismarked = store.organization(origin.as_str(), foreign);
-        {
-            let mut mock = state.lock().unwrap();
-            mock.organizations
-                .insert(unmarked.clone(), invite(KEY).organization_name);
-            mock.organizations
-                .insert(mismarked.clone(), "Mismarked".into());
-            mock.metadata
-                .entry(mismarked.clone())
-                .or_default()
-                .insert(format!("{MARKER}1"), BASE64.encode([0; 32]));
-        }
+        // An interrupted create with no marker is removable by ID alone.
+        state
+            .lock()
+            .unwrap()
+            .fail("marker", Fault::Refuse(Status::SERVICE_UNAVAILABLE));
         assert_eq!(
             directory.invite_account(&invite(KEY)).await,
-            Err(DirectoryError::Conflict)
+            Err(DirectoryError::Uncertain)
         );
-        assert!(!state.lock().unwrap().marked(&unmarked));
-        for key in [KEY, foreign] {
-            assert_eq!(
-                directory.remove_account(key).await,
-                Err(DirectoryError::Conflict)
-            );
-        }
-        // Nor does an invitation take such an organization over.
-        assert_eq!(
-            directory
-                .invite_account(&InviteOrganizationAccountRequest {
-                    organization_name: "Mismarked".into(),
-                    ..invite(foreign)
-                })
-                .await,
-            Err(DirectoryError::Conflict)
-        );
+        assert!(directory.remove_account(KEY).await.unwrap().removed);
 
         let tenant = InviteOrganizationAccountRequest {
             organization_name: "Tenant".into(),
@@ -1993,20 +1885,15 @@ mod tests {
         );
 
         let mock = state.lock().unwrap();
-        let mut left: Vec<_> = mock.organizations.keys().cloned().collect();
-        left.sort();
-        let mut expected = vec![staff.external_id, unmarked, mismarked];
-        expected.sort();
-        assert_eq!(left, expected);
+        assert_eq!(
+            mock.organizations.keys().collect::<Vec<_>>(),
+            [&staff.external_id]
+        );
         assert!(mock.users.is_empty());
     }
 
     #[test]
     fn invitation_credentials_are_required_private_and_separate_from_the_pat() {
-        let root = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
         let secret = tempfile::NamedTempFile::new().unwrap();
         let token = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(token.path(), "a".repeat(32)).unwrap();
@@ -2019,7 +1906,6 @@ mod tests {
                     invitation_application_name: Some("App".into()),
                     invitation_url_template: None,
                     invitation_secret_file: secret_file,
-                    invitation_state_dir: Some(root.path().into()),
                 },
             )
         };
@@ -2036,20 +1922,17 @@ mod tests {
             first.organization("issuer", KEY),
             second.organization("issuer", KEY)
         );
+        assert_ne!(first.subject("issuer", KEY), second.subject("issuer", KEY));
         assert_ne!(
-            first.subject("issuer", KEY, "inputs"),
-            second.subject("issuer", KEY, "inputs")
-        );
-        assert_ne!(
-            first.subject("issuer", KEY, "inputs"),
-            first.subject("issuer", KEY, "other")
+            first.subject("issuer", KEY),
+            first.subject("issuer", "customer-invite-other")
         );
         std::fs::set_permissions(secret.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(configured().is_err());
     }
 
     #[tokio::test]
-    async fn reservations_survive_restart_and_invisible_markers() {
+    async fn restart_repairs_invisible_markers() {
         for fault in [Fault::Lose, Fault::Refuse(Status::SERVICE_UNAVAILABLE)] {
             let (state, origin, directory) = zitadel().await;
             state.lock().unwrap().fail("marker", fault);
@@ -2063,28 +1946,7 @@ mod tests {
                 .unwrap()
                 .hidden
                 .insert(format!("marker:{id}"), 100);
-            let restarted = open_at(
-                &origin,
-                Some("App"),
-                None,
-                directory.fixture.as_ref().unwrap().path(),
-            )
-            .unwrap();
-            for changed in [
-                InviteOrganizationAccountRequest {
-                    given_name: "Other".into(),
-                    ..invite(KEY)
-                },
-                InviteOrganizationAccountRequest {
-                    email: "other@example.test".into(),
-                    ..invite(KEY)
-                },
-            ] {
-                assert_eq!(
-                    restarted.invite_account(&changed).await,
-                    Err(DirectoryError::Conflict)
-                );
-            }
+            let restarted = open(&origin, Some("App"), None).unwrap();
             assert_eq!(state.lock().unwrap().creates, 0);
             restarted.invite_account(&invite(KEY)).await.unwrap();
             let mock = state.lock().unwrap();
@@ -2144,59 +2006,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_page_must_authenticate_even_after_recreation() {
+    async fn tenant_metadata_cannot_block_repair_or_removal() {
         let (state, _, directory) = zitadel().await;
-        let id = directory
-            .invite_account(&invite(KEY))
-            .await
-            .unwrap()
-            .external_organization_id;
-        let old = state.lock().unwrap().metadata[&id]
-            .values()
-            .next()
-            .unwrap()
-            .clone();
-        directory.remove_account(KEY).await.unwrap();
-        directory.invite_account(&invite(KEY)).await.unwrap();
-        for invalid in [old, BASE64.encode([0; 32]), "invalid!".into()] {
+        let invited = directory.invite_account(&invite(KEY)).await.unwrap();
+        let id = &invited.external_organization_id;
+        {
+            let mut mock = state.lock().unwrap();
+            let entries = mock.metadata.get_mut(id).unwrap();
+            entries.clear();
+            entries.insert(format!("{MARKER}000"), BASE64.encode([0; 96]));
+            entries.insert(format!("{MARKER}zzz"), "invalid!".into());
+        }
+        let mut retry = invite(KEY);
+        retry.email = EMAIL.to_ascii_uppercase();
+        assert_eq!(directory.invite_account(&retry).await, Ok(invited.clone()));
+        assert_eq!(state.lock().unwrap().metadata[id].len(), 3);
+        assert_eq!(
+            directory.invite_account(&invite(KEY)).await,
+            Ok(invited.clone())
+        );
+        assert_eq!(state.lock().unwrap().metadata[id].len(), 3);
+        assert!(directory.remove_account(KEY).await.unwrap().removed);
+    }
+
+    #[tokio::test]
+    async fn only_authenticated_input_mismatches_conflict_across_marker_pages() {
+        let (state, _, directory) = zitadel().await;
+        let invited = directory.invite_account(&invite(KEY)).await.unwrap();
+        let id = &invited.external_organization_id;
+        let derivation = directory.invitations.as_ref().unwrap();
+        let other = "a".repeat(64);
+        let write = |value| {
             state
                 .lock()
                 .unwrap()
                 .metadata
-                .get_mut(&id)
+                .get_mut(id)
                 .unwrap()
-                .insert(format!("{MARKER}zzz"), invalid);
-            assert_eq!(
-                directory.invite_account(&invite(KEY)).await,
-                Err(DirectoryError::Conflict)
-            );
-            assert_eq!(
-                directory.remove_account(KEY).await,
-                Err(DirectoryError::Conflict)
-            );
-        }
-        let mock = state.lock().unwrap();
-        assert_eq!(mock.codes.len(), 2);
-        assert!(mock.organizations.contains_key(&id));
+                .insert(format!("{MARKER}zzz"), BASE64.encode(value));
+        };
+        write(derivation.marker(KEY, "different-org", &other));
+        assert_eq!(
+            directory.invite_account(&invite(KEY)).await,
+            Ok(invited.clone())
+        );
+        write(derivation.marker(KEY, id, &other));
+        assert_eq!(
+            directory.invite_account(&invite(KEY)).await,
+            Err(DirectoryError::Conflict)
+        );
+        assert!(directory.remove_account(KEY).await.unwrap().removed);
     }
 
     #[tokio::test]
-    async fn negative_projection_without_a_delete_receipt_is_uncertain() {
+    async fn missing_marker_requires_matching_organization_and_account() {
         let (state, _, directory) = zitadel().await;
-        let id = directory
-            .invite_account(&invite(KEY))
-            .await
+        let invited = directory.invite_account(&invite(KEY)).await.unwrap();
+        let id = &invited.external_organization_id;
+        {
+            let mut mock = state.lock().unwrap();
+            mock.metadata.clear();
+            mock.add_user("colleague", id, "other@example.test");
+        }
+        assert_eq!(
+            directory.invite_account(&invite(KEY)).await,
+            Err(DirectoryError::Uncertain)
+        );
+        state.lock().unwrap().users.remove("colleague");
+        let mut changed = invite(KEY);
+        changed.given_name = "Different".into();
+        assert_eq!(
+            directory.invite_account(&changed).await,
+            Err(DirectoryError::Uncertain)
+        );
+        state
+            .lock()
             .unwrap()
-            .external_organization_id;
-        state.lock().unwrap().hidden.insert(id.clone(), 100);
+            .organizations
+            .insert(id.clone(), "Renamed".into());
+        assert_eq!(
+            directory.invite_account(&invite(KEY)).await,
+            Err(DirectoryError::Uncertain)
+        );
+        assert!(state.lock().unwrap().metadata.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_delete_response_is_uncertain_then_absent() {
+        let (state, _, directory) = zitadel().await;
+        directory.invite_account(&invite(KEY)).await.unwrap();
+        state.lock().unwrap().fail("delete", Fault::Lose);
         assert_eq!(
             directory.remove_account(KEY).await,
             Err(DirectoryError::Uncertain)
         );
-        assert!(state.lock().unwrap().organizations.contains_key(&id));
+        assert!(!directory.remove_account(KEY).await.unwrap().removed);
+    }
+
+    #[tokio::test]
+    async fn remove_after_refused_create_returns_absent() {
+        let (state, origin, directory) = zitadel().await;
+        state
+            .lock()
+            .unwrap()
+            .fail("organization", Fault::Refuse(Status::SERVICE_UNAVAILABLE));
         assert_eq!(
-            directory.remove_account("customer-invite-never-seen").await,
+            directory.invite_account(&invite(KEY)).await,
             Err(DirectoryError::Uncertain)
+        );
+        assert_eq!(
+            directory.remove_account(KEY).await.unwrap(),
+            OrganizationAccountRemoval {
+                external_organization_id: derived(&origin, KEY).external_organization_id,
+                removed: false,
+            }
         );
     }
 

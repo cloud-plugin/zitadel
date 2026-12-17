@@ -21,12 +21,12 @@ authentication: true
 # Optional directory connector. Provisioning needs explicit opt-in.
 # directory:
 #   token_file: /run/secrets/zitadel-directory-pat
-#   allow_provisioning: false
+#   allow_provisioning: true
 #   # Customer invitations, off unless set. Requires allow_provisioning and an
 #   # active Zitadel SMTP provider.
 #   invitation_application_name: Spitzli Cloud
+#   # Back up this private derivation key. Never rotate it.
 #   invitation_secret_file: /run/secrets/zitadel-invitation-hmac
-#   invitation_state_dir: /var/lib/zitadel-provider/invitations
 #   # Optional HTTPS Login V2 link of at most 200 characters. It must contain
 #   # all three placeholders, which Zitadel fills in.
 #   invitation_url_template: "https://auth.example.com/ui/v2/login/verify?userId={{.UserID}}&code={{.Code}}&organization={{.OrgID}}&invite=true"

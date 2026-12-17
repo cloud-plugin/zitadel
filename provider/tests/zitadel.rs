@@ -32,14 +32,10 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
     let origin = url::Url::parse(&issuer)?;
     assert_eq!(origin.host_str(), Some("127.0.0.1"));
     let token_file = PathBuf::from(std::env::var("SPITZLI_IDENTITY_FIXTURE_TOKEN_FILE")?);
+    let pat = std::fs::read_to_string(&token_file)?;
     let account = std::env::var("SPITZLI_IDENTITY_FIXTURE_ACCOUNT")?;
     let home = std::env::var("SPITZLI_IDENTITY_FIXTURE_HOME")?;
 
-    let state = tempfile::tempdir()?;
-    std::fs::set_permissions(
-        state.path(),
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )?;
     let secret = tempfile::NamedTempFile::new()?;
     std::fs::write(secret.path(), uuid::Uuid::new_v4().simple().to_string())?;
     let directory = Directory::open(
@@ -50,7 +46,6 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             invitation_application_name: Some("Spitzli test".into()),
             invitation_url_template: None,
             invitation_secret_file: Some(secret.path().into()),
-            invitation_state_dir: Some(state.path().into()),
         },
     )?;
     let management = IdentityManagement::open(ManagementConfig::Zitadel {
@@ -182,9 +177,12 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert!(!invitee.email_verified);
         assert_eq!(
             plugin
-                .invite_organization_account(invite.clone())
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    email: invite.email.to_ascii_uppercase(),
+                    ..invite.clone()
+                })
                 .await
-                .context("retry tenant invite")?,
+                .context("retry tenant invite with different email casing")?,
             prepared
         );
         assert_eq!(
@@ -208,6 +206,15 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert_eq!(
             plugin.invite_organization_account(rival.clone()).await,
             Err(Error::Conflict)
+        );
+        assert!(
+            !plugin
+                .remove_organization_account(RemoveOrganizationAccountRequest {
+                    provisioning_key: rival.provisioning_key.clone(),
+                    context: Some(context()),
+                })
+                .await?
+                .removed
         );
         let names = || async {
             let page = plugin
@@ -285,12 +292,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                         "{issuer}/v2/users/{}/invite_code/verify",
                         prepared.subject
                     ))
-                    .bearer_auth(
-                        std::fs::read_to_string(std::env::var(
-                            "SPITZLI_IDENTITY_FIXTURE_TOKEN_FILE",
-                        )?)?
-                        .trim(),
-                    )
+                    .bearer_auth(pat.trim())
                     .json(&serde_json::json!({"verificationCode": code}))
                     .send()
                     .await?;
@@ -333,6 +335,20 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             provisioning_key: invite.provisioning_key.clone(),
             context: Some(context()),
         };
+        // Tenant-writable metadata must not veto an explicit removal.
+        let metadata_url = format!(
+            "{issuer}/v2/organizations/{}/metadata",
+            prepared.external_organization_id
+        );
+        client
+            .post(metadata_url)
+            .bearer_auth(pat.trim())
+            .json(&serde_json::json!({"metadata":[{
+                "key":"spitzli.invitation.foreign", "value":"dGVzdA=="
+            }]}))
+            .send()
+            .await?
+            .error_for_status()?;
         let removed = plugin
             .remove_organization_account(removal.clone())
             .await

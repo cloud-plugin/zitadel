@@ -27,7 +27,6 @@ directory:
   allow_provisioning: true
   invitation_application_name: Spitzli Cloud
   invitation_secret_file: /run/secrets/zitadel-invitation-hmac
-  invitation_state_dir: /var/lib/zitadel-provider/invitations
 ```
 
 - Generate a dedicated random key, for example 32 random bytes encoded as
@@ -35,17 +34,15 @@ directory:
   The loader accepts 32–4096 printable, non-space ASCII bytes plus a trailing
   newline within the file size limit. Keep the key separate from the PAT and
   the Core bearer credential. Core sends no new RPC fields.
-- Pre-create the private, writable state directory (0700, same owner) on
-  persistent storage. Paths resolve relative to the provider YAML. All
-  replicas for one issuer must share the same secret and directory, with
-  working directory locks, atomic rename and fsync. Prefer one replica on
-  local storage. Calls wait up to about five seconds for the lock.
-- Keep the issuer, key and state stable across restarts. Back up the key and
-  state securely. Rotation changes the IDs and requires a planned migration.
-  Earlier unkeyed invitation IDs are incompatible. Ordinary provisioning is
-  unchanged. The provider retains one file per reserved organization ID,
-  including deletion receipts, with a keyed input digest, generation UUID
-  and phase. Never roll back or discard this state independently of Zitadel.
+- Treat the HMAC secret as a **non-rotating derivation key**. Back it up
+  securely and restore it with the same issuer on every replica. Losing or
+  rotating it changes both IDs and strands existing invitations, including
+  removal by key. There is no previous-key fallback.
+- The provider needs no writable state volume. Remove the old state directory
+  setting from YAML before upgrading. Paths resolve relative to the YAML file.
+  Core persists each operation key and its original inputs. Send the same
+  inputs on retries, even after an uncertain response. Only the send flag
+  may change.
 
 ### Keys and identifiers
 
@@ -56,59 +53,62 @@ Keys allow up to 128 characters from `A-Z a-z 0-9 - _ : .`. Given and family
 names allow up to 100 bytes each. Organization names and emails allow up to
 200 characters each. Names are trimmed.
 
-The provider uses domain-separated HMAC-SHA256 with length-prefixed fields.
-The issuer and key determine the organization ID. The subject also binds the
-organization name, email and both person names. Numeric IDs use 96 digest
-bits with distinct prefixes (`8` for invitation organizations, `7` for their
-first accounts and `9` for ordinary organizations).
+The provider derives both IDs from the issuer and full operation key using
+domain-separated HMAC-SHA256 with length-prefixed fields. Numeric IDs use 96
+digest bits and distinct prefixes (`8` for invitation organizations, `7` for
+their first accounts, `9` for ordinary organizations). The provider trusts
+the exact derived IDs because another party cannot predict them before use.
+Protect the key, Core's operation records and permissions to create objects
+with caller-supplied IDs. IDs become visible after use. An administrator
+able to recreate objects at known IDs is outside this trust model.
+
+Compared with the stateful preview, organization IDs are unchanged but
+subjects no longer include the input digest. Reconcile existing preview
+accounts before switching. A previous subject is treated as a foreign member.
+Ordinary provisioning is unchanged.
 
 ### Creation and retries
 
-1. Search for the email across the instance, ignoring case and verification.
-   Persist the input binding before asking Zitadel to create an organization.
-   Changed inputs return `ALREADY_EXISTS` even during a projection delay,
-   after restart or after removal. The send flag may change.
-2. Record a successful create and write a marker under
-   `spitzli.invitation.<random UUID>`. Its MAC authenticates the key,
-   organization ID, input digest and creation generation. A fresh generation
-   prevents replay of a previous invitation's marker after provider removal.
-   A retry can finish an interrupted marker write only with a recorded
-   successful create, matching name and empty organization. A matching name
-   or ID alone never authorizes adoption.
-3. Create an unverified human account without a separate verification email.
-   Read the exact subject and check its owner, names, email and active state.
-   Repeat the duplicate search even after acceptance or an ambiguous create.
-   A duplicate returns `ALREADY_EXISTS`. For a known pending account, confirm
-   the marker and re-read the account before withdrawing it. Delete the
-   organization only if no accounts remain. A missing subject alone cannot
-   authorize cleanup.
-4. With `send_invitation` enabled, re-read verification before issuing a code.
-   A retry can replace a pending code. Verified accounts receive no new code
-   and are excluded from automatic cleanup. Audit field `succeeded` describes
-   the RPC result independently of email verification.
+1. Search for the email across the instance without regard to case or
+   verification. A duplicate causes `ALREADY_EXISTS` without automatic cleanup.
+   The provider repeats the search around account creation and on retries.
+   Only the derived subject can receive an invitation.
+2. Create the organization at its derived ID if absent. After a timeout,
+   retry the same operation. The provider can resume an existing active
+   organization with a matching name, no other members and a matching or
+   absent account. It checks owner, profile, email and account state.
+3. A marker under `spitzli.invitation.<random UUID>` carries a keyed digest
+   of the trimmed names and lowercase email, authenticated with the operation
+   key and organization ID. A valid marker for different inputs returns
+   `ALREADY_EXISTS`. Unauthenticated entries are ignored. If no valid marker
+   becomes visible, the provider writes a fresh one after the checks above.
+   A mismatch during repair returns `ABORTED` (uncertain). Without a visible
+   marker or account, only Core can enforce the original input binding.
+4. Create an unverified human without a separate verification email. When
+   `send_invitation` is enabled, re-read verification immediately before
+   requesting a code. A retry can replace a pending code. Verified accounts
+   receive no new code. An invite never withdraws an account. Audit field
+   `succeeded` describes RPC success independently of acceptance.
 
 ### Removal and limits
 
-- Explicit removal includes all accounts, even verified ones. It requires the
-  stored creation record and a valid MAC on every matching entry across all
-  metadata pages. Missing or invalid provenance blocks removal. An owner
-  with metadata write access can prevent removal by deleting or corrupting
-  markers. Protect the provider host, state and instance administrator access.
-  An administrator able to replace an organization under the same ID and
-  replay its current metadata is outside this trust model.
-- A confirmed delete leaves a receipt. Only that receipt plus an absent
-  organization permits `removed: false`. Without it, a negative search after
-  about 850 ms returns `ABORTED` (uncertain), even for an unknown key.
-  The same inputs can be invited again after confirmed removal.
-- A lost organization create or delete response can require operator
-  reconciliation. Retry with identical inputs. If an organization exists
-  without a recorded successful create, the provider refuses to mark it.
-  If a delete succeeded without a receipt, a negative search remains
-  inconclusive. Check Zitadel audit events before intervening.
-- The lock serializes participating provider calls. Zitadel projections may
-  lag, and other writers can still create duplicate emails, accept an
-  invitation or change membership between the last check and the write.
-  These operations have no atomic cross-request guard.
+- Explicit removal targets only the derived organization ID. Zitadel deletes
+  its contents, including verified accounts and any members added later.
+  Metadata, organization name and invitation status cannot veto removal.
+  Use these dedicated organizations only for the corresponding tenant.
+- A confirmed deletion returns `removed: true`. If the organization is absent
+  after about 850 ms of visibility retries, removal returns `removed: false`,
+  including when creation never happened or a previous delete response was
+  lost. Transport failures remain retryable. Projection lag beyond the wait
+  can produce false absence. Check Zitadel audit events if lag is suspected.
+- A new invitation after removal reuses both IDs. Core must serialize
+  operations for the same key and suppress stale removals after success.
+  An old remove request cannot distinguish a newly created organization.
+- A process-local mutex serializes invitations and removals. Separate
+  processes and other writers can race the checks. Zitadel has no atomic
+  instance-wide email uniqueness check. A duplicate can appear after the
+  last search, membership can change, or acceptance can race the final
+  code request. Prefer one provider process for these writes.
 
 ### Invitation link
 
