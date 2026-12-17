@@ -249,6 +249,60 @@ impl Provider for Zitadel {
         })
     }
 
+    fn check_organization_account_invitations(
+        &self,
+        _: wire::identity::DescribeRequest,
+    ) -> Call<'_, wire::identity::OrganizationAccountInvitationSupport> {
+        Box::pin(async move {
+            if !self.directory()?.can_invite() {
+                return Err(Error::Unsupported);
+            }
+            Ok(wire::identity::OrganizationAccountInvitationSupport {})
+        })
+    }
+
+    fn invite_organization_account(
+        &self,
+        input: wire::identity::InviteOrganizationAccountRequest,
+    ) -> Call<'_, wire::identity::OrganizationAccountInvitation> {
+        Box::pin(async move {
+            let context = input.context.as_ref().ok_or(Error::Invalid)?;
+            let result = self.directory()?.invite_account(&input).await;
+            // The error kind carries no account data.
+            tracing::info!(
+                request_id = context.request_id,
+                succeeded = result.is_ok(),
+                error = ?result.as_ref().err(),
+                "Zitadel tenant invitation requested"
+            );
+            Ok(result?)
+        })
+    }
+
+    fn remove_organization_account(
+        &self,
+        input: wire::identity::RemoveOrganizationAccountRequest,
+    ) -> Call<'_, wire::identity::OrganizationAccountRemoval> {
+        Box::pin(async move {
+            let context = input.context.as_ref().ok_or(Error::Invalid)?;
+            let result = self
+                .directory()?
+                .remove_account(&input.provisioning_key)
+                .await;
+            tracing::info!(
+                request_id = context.request_id,
+                outcome = match &result {
+                    Ok(removal) if removal.removed => "removed",
+                    Ok(_) => "absent",
+                    Err(_) => "failed",
+                },
+                error = ?result.as_ref().err(),
+                "Zitadel tenant organization removal requested"
+            );
+            Ok(result?)
+        })
+    }
+
     fn get_account(&self, input: AccountRef) -> Call<'_, DirectoryMember> {
         Box::pin(async move { Ok(self.directory()?.account(&input.subject).await?) })
     }

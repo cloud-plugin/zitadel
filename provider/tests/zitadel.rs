@@ -7,8 +7,9 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use wire::{
     identity::{
-        AccountRef, ChangeSettingRequest, EnsureOrganizationRequest, ListMembersRequest,
-        ListOrganizationsRequest, OrganizationRef, SettingKey,
+        AccountRef, ChangeSettingRequest, DescribeRequest, EnsureOrganizationRequest,
+        InviteOrganizationAccountRequest, ListMembersRequest, ListOrganizationsRequest,
+        OrganizationRef, RemoveOrganizationAccountRequest, SettingKey,
     },
     provider_common::{PageRequest, RequestContext},
 };
@@ -31,14 +32,20 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
     let origin = url::Url::parse(&issuer)?;
     assert_eq!(origin.host_str(), Some("127.0.0.1"));
     let token_file = PathBuf::from(std::env::var("SPITZLI_IDENTITY_FIXTURE_TOKEN_FILE")?);
+    let pat = std::fs::read_to_string(&token_file)?;
     let account = std::env::var("SPITZLI_IDENTITY_FIXTURE_ACCOUNT")?;
     let home = std::env::var("SPITZLI_IDENTITY_FIXTURE_HOME")?;
 
+    let secret = tempfile::NamedTempFile::new()?;
+    std::fs::write(secret.path(), uuid::Uuid::new_v4().simple().to_string())?;
     let directory = Directory::open(
         origin.clone(),
         DirectoryConfig {
             token_file: token_file.clone(),
             allow_provisioning: true,
+            invitation_application_name: Some("Spitzli test".into()),
+            invitation_url_template: None,
+            invitation_secret_file: Some(secret.path().into()),
         },
     )?;
     let management = IdentityManagement::open(ManagementConfig::Zitadel {
@@ -140,6 +147,294 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                 .await?
                 .members
                 .is_empty()
+        );
+
+        plugin
+            .check_organization_account_invitations(DescribeRequest {})
+            .await
+            .context("invitation capability")?;
+        let invite = InviteOrganizationAccountRequest {
+            provisioning_key: "organization-invite-1234567890abcdef1234567890abcdef".into(),
+            organization_name: "Spitzli invitation acceptance".into(),
+            email: "invitation@example.test".into(),
+            given_name: "Lea".into(),
+            family_name: "Test".into(),
+            context: Some(context()),
+            send_invitation: false,
+        };
+        let prepared = plugin
+            .invite_organization_account(invite.clone())
+            .await
+            .context("prepare tenant invite")?;
+        assert_ne!(prepared.external_organization_id, home);
+        let invitee = plugin
+            .get_account(AccountRef {
+                subject: prepared.subject.clone(),
+            })
+            .await?;
+        assert_eq!(invitee.subject, prepared.subject);
+        assert_eq!(invitee.email, invite.email);
+        assert!(!invitee.email_verified);
+        assert_eq!(
+            plugin
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    email: invite.email.to_ascii_uppercase(),
+                    ..invite.clone()
+                })
+                .await
+                .context("retry tenant invite with different email casing")?,
+            prepared
+        );
+        assert_eq!(
+            plugin
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    email: "different@example.test".into(),
+                    ..invite.clone()
+                })
+                .await,
+            Err(Error::Conflict)
+        );
+        // Zitadel would accept the same email in a second organization. The
+        // provider must not: the pending account above already owns it, also
+        // under the other key prefix and with different casing.
+        let rival = InviteOrganizationAccountRequest {
+            provisioning_key: "customer-invite-2026.12:fedcba9876543210".into(),
+            organization_name: "Spitzli invitation rival".into(),
+            email: "Invitation@Example.test".into(),
+            ..invite.clone()
+        };
+        assert_eq!(
+            plugin.invite_organization_account(rival.clone()).await,
+            Err(Error::Conflict)
+        );
+        assert!(
+            !plugin
+                .remove_organization_account(RemoveOrganizationAccountRequest {
+                    provisioning_key: rival.provisioning_key.clone(),
+                    context: Some(context()),
+                })
+                .await?
+                .removed
+        );
+        let names = || async {
+            let page = plugin
+                .list_organizations(ListOrganizationsRequest {
+                    page: Some(PageRequest {
+                        limit: 100,
+                        cursor: String::new(),
+                    }),
+                })
+                .await?;
+            anyhow::Ok(
+                page.organizations
+                    .into_iter()
+                    .map(|organization| organization.name)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(!names().await?.contains(&rival.organization_name));
+
+        let mailbox = url::Url::parse(&std::env::var("SPITZLI_IDENTITY_FIXTURE_MAILBOX")?)?;
+        assert_eq!(mailbox.host_str(), Some("127.0.0.1"));
+        assert_eq!(
+            plugin
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    send_invitation: true,
+                    ..invite.clone()
+                })
+                .await
+                .context("send tenant invite")?,
+            prepared
+        );
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let mut delivered = false;
+        for _ in 0..50 {
+            let messages: Value = client
+                .get(mailbox.join("/api/v1/messages")?)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if let Some(message) = messages["messages"].as_array().and_then(|messages| {
+                messages
+                    .iter()
+                    .find(|mail| mail["To"][0]["Address"] == "invitation@example.test")
+            }) {
+                let id = message["ID"].as_str().context("missing message ID")?;
+                let mail: Value = client
+                    .get(mailbox.join(&format!("/api/v1/message/{id}"))?)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let body = mail["Text"]
+                    .as_str()
+                    .filter(|body| !body.is_empty())
+                    .or_else(|| mail["HTML"].as_str())
+                    .context("invite mail body missing")?;
+                let body = body.replace("&amp;", "&");
+                let (link, code) = body
+                    .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '(' | ')'))
+                    .filter_map(|part| url::Url::parse(part).ok())
+                    .filter(|url| url.origin().ascii_serialization() == issuer)
+                    .find_map(|url| {
+                        url.query_pairs()
+                            .find(|(key, _)| key == "code")
+                            .map(|(_, code)| code.into_owned())
+                            .map(|code| (url, code))
+                    })
+                    .context("missing local invitation link")?;
+                assert!(link.path().starts_with("/ui/login/"));
+                let response = client
+                    .post(format!(
+                        "{issuer}/v2/users/{}/invite_code/verify",
+                        prepared.subject
+                    ))
+                    .bearer_auth(pat.trim())
+                    .json(&serde_json::json!({"verificationCode": code}))
+                    .send()
+                    .await?;
+                assert!(
+                    response.status().is_success(),
+                    "verify invitation returned {}",
+                    response.status()
+                );
+
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(
+            delivered,
+            "Zitadel did not deliver the organization invitation"
+        );
+        assert!(
+            plugin
+                .get_account(AccountRef {
+                    subject: prepared.subject.clone()
+                })
+                .await?
+                .email_verified
+        );
+        // A retry after acceptance is idempotent and issues no new code.
+        assert_eq!(
+            plugin
+                .invite_organization_account(InviteOrganizationAccountRequest {
+                    send_invitation: true,
+                    ..invite.clone()
+                })
+                .await
+                .context("retry after acceptance")?,
+            prepared
+        );
+
+        let removal = RemoveOrganizationAccountRequest {
+            provisioning_key: invite.provisioning_key.clone(),
+            context: Some(context()),
+        };
+        // Tenant-writable metadata must not veto an explicit removal.
+        let metadata_url = format!(
+            "{issuer}/v2/organizations/{}/metadata",
+            prepared.external_organization_id
+        );
+        client
+            .post(metadata_url)
+            .bearer_auth(pat.trim())
+            .json(&serde_json::json!({"metadata":[{
+                "key":"spitzli.invitation.foreign", "value":"dGVzdA=="
+            }]}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let removed = plugin
+            .remove_organization_account(removal.clone())
+            .await
+            .context("remove tenant organization")?;
+        assert!(removed.removed);
+        assert_eq!(
+            removed.external_organization_id,
+            prepared.external_organization_id
+        );
+        assert_eq!(
+            plugin
+                .get_account(AccountRef {
+                    subject: prepared.subject.clone()
+                })
+                .await,
+            Err(Error::NotFound)
+        );
+        // Idempotent; the home organization is untouched.
+        assert!(!plugin.remove_organization_account(removal).await?.removed);
+        plugin
+            .get_organization(OrganizationRef {
+                external_id: home.clone(),
+            })
+            .await
+            .context("home organization survives removal")?;
+        // Only invitation keys remove anything. The organization provisioned
+        // above is out of reach, and so is a key that was never invited.
+        assert_eq!(
+            plugin
+                .remove_organization_account(RemoveOrganizationAccountRequest {
+                    provisioning_key: "spitzli-local-test-org".into(),
+                    context: Some(context()),
+                })
+                .await,
+            Err(Error::Invalid)
+        );
+        assert!(
+            names()
+                .await?
+                .contains(&"Spitzli plugin round-trip".to_owned())
+        );
+        // With the first account gone its email is free for the other key.
+        let second = plugin
+            .invite_organization_account(rival.clone())
+            .await
+            .context("invite under the customer prefix")?;
+        assert_ne!(
+            second.external_organization_id,
+            prepared.external_organization_id
+        );
+        assert!(names().await?.contains(&rival.organization_name));
+        let removal = RemoveOrganizationAccountRequest {
+            provisioning_key: rival.provisioning_key.clone(),
+            context: Some(context()),
+        };
+        assert!(
+            plugin
+                .remove_organization_account(removal.clone())
+                .await?
+                .removed
+        );
+        assert!(!plugin.remove_organization_account(removal).await?.removed);
+        assert!(!names().await?.contains(&rival.organization_name));
+        // A removed key can be invited again.
+        let again = plugin
+            .invite_organization_account(invite.clone())
+            .await
+            .context("invite a removed key again")?;
+        assert_eq!(again, prepared);
+        // The reused IDs start over: nothing of the accepted account remains.
+        assert!(
+            !plugin
+                .get_account(AccountRef {
+                    subject: again.subject.clone()
+                })
+                .await?
+                .email_verified
+        );
+        assert!(
+            plugin
+                .remove_organization_account(RemoveOrganizationAccountRequest {
+                    provisioning_key: invite.provisioning_key.clone(),
+                    context: Some(context()),
+                })
+                .await?
+                .removed
         );
 
         let key = SettingKey {

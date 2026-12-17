@@ -73,16 +73,20 @@ pub async fn serve(path: &Path) -> anyhow::Result<()> {
         .directory
         .map(|mut settings| {
             settings.token_file = root.join(settings.token_file);
+            settings.invitation_secret_file = settings.invitation_secret_file.map(|p| root.join(p));
             directory::Directory::open(origin, settings)
         })
         .transpose()?;
-    let provider = Zitadel::new(config.issuer, config.authentication, management, directory)?;
     let token = directory::private_token(&root.join(config.token_file))
         .context("read Core-to-provider credential")?;
     let token = token
         .to_str()?
         .strip_prefix("Bearer ")
         .expect("credential is a bearer token");
+    if let Some(directory) = &directory {
+        directory.check_grpc_token(token)?;
+    }
+    let provider = Zitadel::new(config.issuer, config.authentication, management, directory)?;
     let service = Grpc::new(provider, token)?.into_service();
     let mut server = Server::builder();
     if let Some(tls) = config.tls {
