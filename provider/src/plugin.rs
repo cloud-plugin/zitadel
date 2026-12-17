@@ -271,7 +271,7 @@ impl Provider for Zitadel {
             // The error kind carries no account data.
             tracing::info!(
                 request_id = context.request_id,
-                accepted = result.is_ok(),
+                succeeded = result.is_ok(),
                 error = ?result.as_ref().err(),
                 "Zitadel tenant invitation requested"
             );

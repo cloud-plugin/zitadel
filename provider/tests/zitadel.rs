@@ -35,6 +35,13 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
     let account = std::env::var("SPITZLI_IDENTITY_FIXTURE_ACCOUNT")?;
     let home = std::env::var("SPITZLI_IDENTITY_FIXTURE_HOME")?;
 
+    let state = tempfile::tempdir()?;
+    std::fs::set_permissions(
+        state.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    let secret = tempfile::NamedTempFile::new()?;
+    std::fs::write(secret.path(), uuid::Uuid::new_v4().simple().to_string())?;
     let directory = Directory::open(
         origin.clone(),
         DirectoryConfig {
@@ -42,6 +49,8 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             allow_provisioning: true,
             invitation_application_name: Some("Spitzli test".into()),
             invitation_url_template: None,
+            invitation_secret_file: Some(secret.path().into()),
+            invitation_state_dir: Some(state.path().into()),
         },
     )?;
     let management = IdentityManagement::open(ManagementConfig::Zitadel {

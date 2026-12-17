@@ -18,92 +18,97 @@ Start the separately configured provider and bind its endpoint, bearer credentia
 
 ## Customer invitations
 
-Off by default. Set `directory.allow_provisioning: true` and
-`directory.invitation_application_name` to enable
-`CheckOrganizationAccountInvitations`, `InviteOrganizationAccount` and
-`RemoveOrganizationAccount`.
+Invitations are off by default. To enable the three organization account
+invitation RPCs, configure the provider as follows.
+
+```yaml
+directory:
+  token_file: /run/secrets/zitadel-directory-pat
+  allow_provisioning: true
+  invitation_application_name: Spitzli Cloud
+  invitation_secret_file: /run/secrets/zitadel-invitation-hmac
+  invitation_state_dir: /var/lib/zitadel-provider/invitations
+```
+
+- Generate a dedicated random key, for example 32 random bytes encoded as
+  hex. Mount it as a private file owned by the service user (0600).
+  The loader accepts 32–4096 printable, non-space ASCII bytes plus a trailing
+  newline within the file size limit. Keep the key separate from the PAT and
+  the Core bearer credential. Core sends no new RPC fields.
+- Pre-create the private, writable state directory (0700, same owner) on
+  persistent storage. Paths resolve relative to the provider YAML. All
+  replicas for one issuer must share the same secret and directory, with
+  working directory locks, atomic rename and fsync. Prefer one replica on
+  local storage. Calls wait up to about five seconds for the lock.
+- Keep the issuer, key and state stable across restarts. Back up the key and
+  state securely. Rotation changes the IDs and requires a planned migration.
+  Earlier unkeyed invitation IDs are incompatible. Ordinary provisioning is
+  unchanged. The provider retains one file per reserved organization ID,
+  including deletion receipts, with a keyed input digest, generation UUID
+  and phase. Never roll back or discard this state independently of Zitadel.
 
 ### Keys and identifiers
 
-Core supplies a stable provisioning key per invitation. Invitation keys start
-with `organization-invite-` or `customer-invite-`. Both prefixes are accepted,
-and the whole key identifies the invitation, so the same suffix under the
-other prefix is a different invitation. Any other key returns
-`INVALID_ARGUMENT` for invitations and removals, and `EnsureOrganization`
-rejects keys with an invitation prefix.
+Core supplies a stable key starting with `organization-invite-` or
+`customer-invite-`. The prefix is part of the key. Other keys fail with
+`INVALID_ARGUMENT`, and `EnsureOrganization` rejects invitation prefixes.
+Keys allow up to 128 characters from `A-Z a-z 0-9 - _ : .`. Given and family
+names allow up to 100 bytes each. Organization names and emails allow up to
+200 characters each. Names are trimmed.
 
-The provider derives the organization ID and the first account's user ID from
-the issuer and the key. Invitations use their own derivation, so their IDs
-never coincide with those of `EnsureOrganization`: provisioned organizations
-start with `9`, invitation organizations with `8` and their first accounts
-with `7`.
+The provider uses domain-separated HMAC-SHA256 with length-prefixed fields.
+The issuer and key determine the organization ID. The subject also binds the
+organization name, email and both person names. Numeric IDs use 96 digest
+bits with distinct prefixes (`8` for invitation organizations, `7` for their
+first accounts and `9` for ordinary organizations).
 
-Validation follows the SDK contract: keys of up to 128 characters from
-`A-Z a-z 0-9 - _ : .`, given and family names of up to 100 bytes, and the
-SDK's email rule. Zitadel adds two limits: organization names and emails hold
-at most 200 characters. Names are stored without surrounding whitespace.
+### Creation and retries
 
-### What an invitation does
+1. Search for the email across the instance, ignoring case and verification.
+   Persist the input binding before asking Zitadel to create an organization.
+   Changed inputs return `ALREADY_EXISTS` even during a projection delay,
+   after restart or after removal. The send flag may change.
+2. Record a successful create and write a marker under
+   `spitzli.invitation.<random UUID>`. Its MAC authenticates the key,
+   organization ID, input digest and creation generation. A fresh generation
+   prevents replay of a previous invitation's marker after provider removal.
+   A retry can finish an interrupted marker write only with a recorded
+   successful create, matching name and empty organization. A matching name
+   or ID alone never authorizes adoption.
+3. Create an unverified human account without a separate verification email.
+   Read the exact subject and check its owner, names, email and active state.
+   Repeat the duplicate search even after acceptance or an ambiguous create.
+   A duplicate returns `ALREADY_EXISTS`. For a known pending account, confirm
+   the marker and re-read the account before withdrawing it. Delete the
+   organization only if no accounts remain. A missing subject alone cannot
+   authorize cleanup.
+4. With `send_invitation` enabled, re-read verification before issuing a code.
+   A retry can replace a pending code. Verified accounts receive no new code
+   and are excluded from automatic cleanup. Audit field `succeeded` describes
+   the RPC result independently of email verification.
 
-1. It searches all accounts of the instance for the email, ignoring case and
-   whether the email is verified. Zitadel does not keep emails unique across
-   organizations, so the provider does. Any account other than the one derived
-   from this key returns `ALREADY_EXISTS`. An existing account is never reused
-   or taken over.
-2. It creates the organization and, before any account exists, writes a marker
-   into the organization metadata (an entry under `spitzli.invitation.`). The
-   marker holds a fingerprint of the key and a fingerprint of the inputs
-   (organization name, email, given and family name).
-3. It creates the first human user (given name, family name, unverified email).
-   No separate verification email is sent. It then searches for the email
-   again and withdraws the invitation if a second account has appeared.
-4. When `send_invitation` is set, it sends a Zitadel invite code. A retry
-   replaces the code. Once the account has accepted (verified email), a retry
-   returns the same result without a new code.
+### Removal and limits
 
-A retry with the same key but a different organization name, email or name
-returns `ALREADY_EXISTS`. This also holds while only the organization exists,
-because the marker binds the inputs. Ambiguous writes return `ABORTED`. A
-retry with the same key and inputs then completes the invitation, including an
-organization whose marker was never written, as long as it carries the
-requested name and no account other than this key's.
-
-When an unaccepted invitation meets a duplicate email, the provider withdraws
-it before it answers `ALREADY_EXISTS`: it deletes the invitation's account,
-then the organization unless another account lives in it. This also applies
-to a pending invitation whose email shows up on another account later. An
-accepted account is never touched. If Zitadel refuses the account for another
-reason, the organization stays bound to the key. The same inputs resume it and
-a removal deletes it.
-
-### Removal
-
-`RemoveOrganizationAccount` deletes an organization, together with its
-accounts, only when its ID is the one derived for this invitation key and it
-carries that key's marker. Organizations from `EnsureOrganization`, the home
-organization and anything created elsewhere have neither. An organization
-under the derived ID without the marker returns `ALREADY_EXISTS` and is left
-alone. A key that was removed can be invited again.
-
-### Limits
-
-- The email check cannot be atomic. Zitadel has no instance-wide email
-  constraint, and its search trails writes by a moment. One provider process
-  serializes its invitations, which closes the race between its own calls. Two
-  provider processes, or another client of the same Zitadel instance, can
-  still create two accounts with one email at the same moment. Each later call
-  for the unaccepted invitation repeats the check. Run one provider process
-  per Zitadel instance.
-- Zitadel cannot create an organization together with its metadata. Between
-  the two writes the organization has no marker. A call with different inputs
-  that arrives in that window can bind the key to its own inputs. It still
-  cannot change an account that already exists.
-- Zitadel serves organizations and metadata from projections that trail
-  writes. The provider waits up to about a second before it treats an
-  organization or its marker as absent. Beyond that, a removal reports
-  `removed: false` or `ALREADY_EXISTS`, and a retry settles it.
-- The marker lives in organization metadata, which an organization owner can
-  edit. Without it the provider no longer removes the organization.
+- Explicit removal includes all accounts, even verified ones. It requires the
+  stored creation record and a valid MAC on every matching entry across all
+  metadata pages. Missing or invalid provenance blocks removal. An owner
+  with metadata write access can prevent removal by deleting or corrupting
+  markers. Protect the provider host, state and instance administrator access.
+  An administrator able to replace an organization under the same ID and
+  replay its current metadata is outside this trust model.
+- A confirmed delete leaves a receipt. Only that receipt plus an absent
+  organization permits `removed: false`. Without it, a negative search after
+  about 850 ms returns `ABORTED` (uncertain), even for an unknown key.
+  The same inputs can be invited again after confirmed removal.
+- A lost organization create or delete response can require operator
+  reconciliation. Retry with identical inputs. If an organization exists
+  without a recorded successful create, the provider refuses to mark it.
+  If a delete succeeded without a receipt, a negative search remains
+  inconclusive. Check Zitadel audit events before intervening.
+- The lock serializes participating provider calls. Zitadel projections may
+  lag, and other writers can still create duplicate emails, accept an
+  invitation or change membership between the last check and the write.
+  These operations have no atomic cross-request guard.
 
 ### Invitation link
 
