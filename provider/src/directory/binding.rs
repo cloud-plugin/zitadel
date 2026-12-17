@@ -7,7 +7,7 @@ use sha2::Sha256;
 use super::{INVITED_ACCOUNT, INVITED_ORGANIZATION, numeric_id, private_secret};
 
 pub(super) struct DerivationKey {
-    secret: String,
+    secret: zeroize::Zeroizing<String>,
 }
 
 impl DerivationKey {
@@ -18,6 +18,14 @@ impl DerivationKey {
             "invitation secret must differ from the directory credential"
         );
         Ok(Self { secret })
+    }
+
+    pub fn check_grpc_token(&self, token: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.secret.as_str() != token,
+            "invitation secret must differ from the Core-to-provider credential"
+        );
+        Ok(())
     }
 
     fn mac(&self, parts: &[&str]) -> Hmac<Sha256> {

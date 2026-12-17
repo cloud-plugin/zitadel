@@ -27,8 +27,10 @@ wire.workspace = true
 yaml_serde.workspace = true
 hex = "0.4"
 hmac = "0.12"
+zeroize = "1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 axum.workspace = true

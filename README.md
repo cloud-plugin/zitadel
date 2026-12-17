@@ -100,15 +100,20 @@ Ordinary provisioning is unchanged.
   after about 850 ms of visibility retries, removal returns `removed: false`,
   including when creation never happened or a previous delete response was
   lost. Transport failures remain retryable. Projection lag beyond the wait
-  can produce false absence. Check Zitadel audit events if lag is suspected.
+  can produce false absence. If an invite for this key may still commit,
+  treat this result as a snapshot and retry removal later.
 - A new invitation after removal reuses both IDs. Core must serialize
   operations for the same key and suppress stale removals after success.
   An old remove request cannot distinguish a newly created organization.
-- A process-local mutex serializes invitations and removals. Separate
-  processes and other writers can race the checks. Zitadel has no atomic
+- Replicas are supported, but route **all invitations and removals through
+  one provider process**. The mutex only serializes operations within that
+  process. Other writers can race the checks. Zitadel has no atomic
   instance-wide email uniqueness check. A duplicate can appear after the
   last search, membership can change, or acceptance can race the final
-  code request. Prefer one provider process for these writes.
+  code request.
+- Invitations have a 20-second deadline, including time waiting for the
+  mutex. On timeout the provider returns an uncertain outcome and starts
+  no further writes. Requests already sent to Zitadel may still commit.
 
 ### Invitation link
 

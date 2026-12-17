@@ -14,11 +14,13 @@ use reqwest::{Client, Method, StatusCode, header::HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use url::Url;
 use wire::identity::{
     DirectoryMember, ExternalOrganization, InviteOrganizationAccountRequest, MemberPage,
     OrganizationAccountInvitation, OrganizationAccountRemoval, OrganizationPage,
 };
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +59,14 @@ const INVITED_ACCOUNT: &str = "spitzli-zitadel-invitation-account-v1";
 const MARKER: &str = "spitzli.invitation.";
 static INVITATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const USERS: &str = "/v2/users";
+
+const INVITATION_TIMEOUT: Duration = Duration::from_secs(20);
+
+enum Operation {
+    Read,
+    Write,
+    InvitationWrite(Instant),
+}
 
 #[derive(Clone)]
 pub struct Directory {
@@ -137,7 +147,7 @@ impl Directory {
         method: Method,
         path: &str,
         body: Option<&Value>,
-        write: bool,
+        operation: Operation,
     ) -> Result<Value, DirectoryError> {
         let url = self
             .origin
@@ -150,6 +160,7 @@ impl Directory {
         if let Some(body) = body {
             request = request.json(body);
         }
+        let write = !matches!(operation, Operation::Read);
         let transport_failure = || {
             if write {
                 DirectoryError::Uncertain
@@ -157,6 +168,12 @@ impl Directory {
                 DirectoryError::Unavailable
             }
         };
+        // A ready future may keep running in the same poll past timeout_at.
+        if let Operation::InvitationWrite(deadline) = operation
+            && Instant::now() >= deadline
+        {
+            return Err(DirectoryError::Uncertain);
+        }
         let mut response = request.send().await.map_err(|_| transport_failure())?;
         let status = response.status();
         if !status.is_success() {
@@ -193,7 +210,7 @@ impl Directory {
                 Method::POST,
                 "/v2/organizations/_search",
                 Some(&json!({"query":{"offset":offset.to_string(),"limit":limit}})),
-                false,
+                Operation::Read,
             )
             .await?;
         let items = result_items(&response)?;
@@ -236,7 +253,7 @@ impl Directory {
         envelope: &str,
     ) -> Result<Vec<Value>, DirectoryError> {
         let response = self
-            .request(Method::POST, path, Some(body), false)
+            .request(Method::POST, path, Some(body), Operation::Read)
             .await
             .map_err(|error| match error {
                 DirectoryError::NotFound => DirectoryError::Protocol,
@@ -291,7 +308,7 @@ impl Directory {
                 Method::POST,
                 "/v2/organizations",
                 Some(&json!({"organizationId":external_id,"name":name})),
-                true,
+                Operation::Write,
             )
             .await;
         match &result {
@@ -315,6 +332,13 @@ impl Directory {
         Err(DirectoryError::Uncertain)
     }
 
+    pub(crate) fn check_grpc_token(&self, token: &str) -> anyhow::Result<()> {
+        if let Some(key) = &self.invitations {
+            key.check_grpc_token(token)?;
+        }
+        Ok(())
+    }
+
     pub fn can_invite(&self) -> bool {
         self.invitation_application_name.is_some()
     }
@@ -327,6 +351,19 @@ impl Directory {
     pub async fn invite_account(
         &self,
         input: &InviteOrganizationAccountRequest,
+    ) -> Result<OrganizationAccountInvitation, DirectoryError> {
+        // Include queueing on the process mutex in the budget below Core's 30 s limit.
+        let deadline = Instant::now() + INVITATION_TIMEOUT;
+        match tokio::time::timeout_at(deadline, self.invite_until(input, deadline)).await {
+            Ok(result) if Instant::now() < deadline => result,
+            _ => Err(DirectoryError::Uncertain),
+        }
+    }
+
+    async fn invite_until(
+        &self,
+        input: &InviteOrganizationAccountRequest,
+        deadline: Instant,
     ) -> Result<OrganizationAccountInvitation, DirectoryError> {
         let application_name = self
             .invitation_application_name
@@ -377,7 +414,10 @@ impl Directory {
         let email_query = || json!({"emailQuery":{"emailAddress":email,"method":"TEXT_QUERY_METHOD_EQUALS_IGNORE_CASE"}});
         let _serialized = INVITATION_LOCK.lock().await;
         let path = format!("{USERS}/{subject}");
-        let mut account = match self.request(Method::GET, &path, None, false).await {
+        let mut account = match self
+            .request(Method::GET, &path, None, Operation::Read)
+            .await
+        {
             Ok(found) => Some(found),
             Err(DirectoryError::NotFound) => None,
             Err(error) => return Err(error),
@@ -404,7 +444,10 @@ impl Directory {
                 if !marked {
                     // The marker visibility wait may have outlasted the user
                     // projection. Check the subject again before binding inputs.
-                    account = match self.request(Method::GET, &path, None, false).await {
+                    account = match self
+                        .request(Method::GET, &path, None, Operation::Read)
+                        .await
+                    {
                         Ok(found) => {
                             accepted(&found).map_err(|_| DirectoryError::Uncertain)?;
                             Some(found)
@@ -413,7 +456,7 @@ impl Directory {
                         Err(DirectoryError::NotFound) => return Err(DirectoryError::Uncertain),
                         Err(error) => return Err(error),
                     };
-                    self.mark(derivation, key, &organization_id, &inputs)
+                    self.mark(deadline, derivation, key, &organization_id, &inputs)
                         .await?;
                 }
             }
@@ -429,7 +472,7 @@ impl Directory {
                         Method::POST,
                         "/v2/organizations",
                         Some(&json!({"organizationId":&organization_id,"name":name})),
-                        true,
+                        Operation::InvitationWrite(deadline),
                     )
                     .await;
                 match created {
@@ -446,7 +489,7 @@ impl Directory {
                     }
                     Err(error) => return Err(error),
                 }
-                self.mark(derivation, key, &organization_id, &inputs)
+                self.mark(deadline, derivation, key, &organization_id, &inputs)
                     .await?;
             }
             Err(error) => return Err(error),
@@ -469,7 +512,7 @@ impl Directory {
                             "email": {"email": email, "returnCode": {}},
                         },
                     })),
-                    true,
+                    Operation::InvitationWrite(deadline),
                 )
                 .await;
             let ambiguous = match created {
@@ -482,7 +525,9 @@ impl Directory {
             let mut read = Err(DirectoryError::NotFound);
             for delay in [0, 100, 250] {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
-                read = self.request(Method::GET, &path, None, false).await;
+                read = self
+                    .request(Method::GET, &path, None, Operation::Read)
+                    .await;
                 if read.is_ok() {
                     break;
                 }
@@ -505,7 +550,7 @@ impl Directory {
         if !verified && input.send_invitation {
             // Acceptance can still race the send after this last read.
             let latest = self
-                .request(Method::GET, &path, None, false)
+                .request(Method::GET, &path, None, Operation::Read)
                 .await
                 .map_err(|_| DirectoryError::Uncertain)?;
             if !accepted(&latest)? {
@@ -517,7 +562,7 @@ impl Directory {
                     Method::POST,
                     &format!("{path}/invite_code"),
                     Some(&json!({"sendCode": send})),
-                    true,
+                    Operation::InvitationWrite(deadline),
                 )
                 .await?;
             }
@@ -559,7 +604,7 @@ impl Directory {
                 "filters": [{"keyFilter": {"key": MARKER, "method": "TEXT_FILTER_METHOD_STARTS_WITH"}}]
             });
             let page = self
-                .request(Method::POST, &path, Some(&query), false)
+                .request(Method::POST, &path, Some(&query), Operation::Read)
                 .await?;
             let pagination = page["pagination"]
                 .as_object()
@@ -611,6 +656,7 @@ impl Directory {
 
     async fn mark(
         &self,
+        deadline: Instant,
         derivation: &DerivationKey,
         key: &str,
         id: &str,
@@ -624,7 +670,7 @@ impl Directory {
                 "key":format!("{MARKER}{}",uuid::Uuid::new_v4()),
                 "value":BASE64.encode(derivation.marker(key,id,inputs)),
             }]})),
-            true,
+            Operation::InvitationWrite(deadline),
         )
         .await
         .map_err(|error| match error {
@@ -678,7 +724,7 @@ impl Directory {
             Method::DELETE,
             &format!("/v2/organizations/{id}"),
             None,
-            true,
+            Operation::Write,
         )
         .await
         .map_err(|error| match error {
@@ -699,7 +745,12 @@ impl Directory {
             return Err(DirectoryError::Invalid);
         }
         let response = self
-            .request(Method::GET, &format!("/v2/users/{subject}"), None, false)
+            .request(
+                Method::GET,
+                &format!("/v2/users/{subject}"),
+                None,
+                Operation::Read,
+            )
             .await?;
         let user = &response["user"];
         if user["userId"] != subject {
@@ -724,7 +775,7 @@ impl Directory {
                 "/v2/users",
                 Some(&json!({"query":{"offset":offset.to_string(),"limit":limit},
                 "queries":[{"organizationIdQuery":{"organizationId":external_id}}]})),
-                false,
+                Operation::Read,
             )
             .await?;
         let items = result_items(&response)?;
@@ -743,12 +794,12 @@ impl Directory {
 
 pub(crate) fn private_token(path: &Path) -> anyhow::Result<HeaderValue> {
     let secret = private_secret(path)?;
-    let mut token = HeaderValue::from_str(&format!("Bearer {secret}"))?;
+    let mut token = HeaderValue::from_str(&format!("Bearer {}", secret.as_str()))?;
     token.set_sensitive(true);
     Ok(token)
 }
 
-fn private_secret(path: &Path) -> anyhow::Result<String> {
+fn private_secret(path: &Path) -> anyhow::Result<Zeroizing<String>> {
     let file = std::fs::File::open(path)?;
     let metadata = file.metadata()?;
     anyhow::ensure!(
@@ -757,14 +808,15 @@ fn private_secret(path: &Path) -> anyhow::Result<String> {
             && metadata.mode() & 0o077 == 0,
         "provider credential file must be private and owned by the service user"
     );
-    let mut secret = String::new();
+    let mut secret = Zeroizing::new(String::with_capacity(4097));
     file.take(4097).read_to_string(&mut secret)?;
-    let secret = secret.trim_end_matches(['\r', '\n']);
+    let len = secret.trim_end_matches(['\r', '\n']).len();
+    secret.truncate(len);
     anyhow::ensure!(
         (32..=4096).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_graphic()),
         "invalid provider credential"
     );
-    Ok(secret.to_owned())
+    Ok(secret)
 }
 
 /// The SDK's provisioning key rule.
@@ -1374,6 +1426,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invitation_deadline_includes_lock_wait() {
+        let (state, _, directory) = zitadel().await;
+        let _guard = INVITATION_LOCK.lock().await;
+        tokio::time::pause();
+        let start = Instant::now();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(21),
+                directory.invite_account(&invite(KEY))
+            )
+            .await
+            .expect("invitation must time out while queued"),
+            Err(DirectoryError::Uncertain)
+        );
+        // Tokio rounds timers up to the next millisecond.
+        assert_eq!(start.elapsed().as_secs(), 20);
+        assert!(state.lock().unwrap().organizations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_invitation_cannot_create_or_send_a_code() {
+        let (state, _, directory) = zitadel().await;
+        let mut request = invite(KEY);
+        assert_eq!(
+            directory.invite_until(&request, Instant::now()).await,
+            Err(DirectoryError::Uncertain)
+        );
+        assert!(state.lock().unwrap().organizations.is_empty());
+        request.send_invitation = false;
+        directory.invite_account(&request).await.unwrap();
+        request.send_invitation = true;
+        assert_eq!(
+            directory.invite_until(&request, Instant::now()).await,
+            Err(DirectoryError::Uncertain)
+        );
+        assert!(state.lock().unwrap().codes.is_empty());
+    }
+
+    #[tokio::test]
     async fn invitation_is_idempotent_per_key() {
         let (state, origin, directory) = zitadel().await;
         let request = invite(KEY);
@@ -1915,7 +2006,10 @@ mod tests {
         std::fs::write(secret.path(), "b".repeat(31)).unwrap();
         assert!(configured().is_err());
         std::fs::write(secret.path(), "b".repeat(32)).unwrap();
-        let first = configured().unwrap().invitations.unwrap();
+        let directory = configured().unwrap();
+        assert!(directory.check_grpc_token(&"b".repeat(32)).is_err());
+        assert!(directory.check_grpc_token(&"c".repeat(32)).is_ok());
+        let first = directory.invitations.unwrap();
         std::fs::write(secret.path(), "c".repeat(32)).unwrap();
         let second = configured().unwrap().invitations.unwrap();
         assert_ne!(
