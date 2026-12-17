@@ -1,6 +1,7 @@
 mod binding;
 
 use std::{
+    collections::HashSet,
     io::Read as _,
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
@@ -44,6 +45,8 @@ pub enum DirectoryError {
     NotFound,
     Forbidden,
     Conflict,
+    VerifiedAccount,
+    ForeignAccount,
     Unavailable,
     Uncertain,
     Protocol,
@@ -59,6 +62,7 @@ const INVITED_ACCOUNT: &str = "spitzli-zitadel-invitation-account-v1";
 const MARKER: &str = "spitzli.invitation.";
 static INVITATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const USERS: &str = "/v2/users";
+const MAX_REMOVAL_PAGES: usize = 50;
 
 const INVITATION_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -597,7 +601,7 @@ impl Directory {
         let mut offset = 0u64;
         let mut total = None;
         let mut matched = false;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         loop {
             let query = json!({
                 "pagination": {"offset": offset.to_string(), "limit": 100, "asc": true},
@@ -680,19 +684,188 @@ impl Directory {
         Ok(())
     }
 
+    // Unlike members(), deletion must not silently filter malformed users or
+    // assume a short page is the last one.
+    async fn removal_users(
+        &self,
+        id: &str,
+        subject: &str,
+        allow_verified: bool,
+    ) -> Result<HashSet<String>, DirectoryError> {
+        let mut seen = HashSet::new();
+        let mut expected = None;
+        let mut protected = false;
+        let mut foreign = false;
+        for _ in 0..MAX_REMOVAL_PAGES {
+            let query = json!({
+                "query": {"offset": seen.len().to_string(), "limit": 100, "asc": true},
+                "queries": [members_query(id)],
+            });
+            let response = self
+                .request(Method::POST, USERS, Some(&query), Operation::Read)
+                .await
+                .map_err(|_| DirectoryError::Unavailable)?;
+            let items = result_items(&response).map_err(|_| DirectoryError::Unavailable)?;
+            let details = &response["details"];
+            let total = match details.get("totalResult") {
+                Some(Value::String(count)) => count
+                    .parse::<usize>()
+                    .map_err(|_| DirectoryError::Unavailable)?,
+                // v4.21 omits both zero and the empty repeated field.
+                None if response.get("result").is_none()
+                    && seen.is_empty()
+                    && details["timestamp"].as_str().is_some_and(|s| !s.is_empty()) =>
+                {
+                    0
+                }
+                _ => return Err(DirectoryError::Unavailable),
+            };
+            if expected
+                .replace(total)
+                .is_some_and(|previous| previous != total)
+                || items.len() > total.saturating_sub(seen.len())
+                || (items.is_empty() && seen.len() != total)
+            {
+                return Err(DirectoryError::Unavailable);
+            }
+            for user in items {
+                // Foreign IDs never enter a URL. Custom IDs outside the
+                // provider's own alphabet still block removal.
+                let user_id = user["userId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(DirectoryError::Unavailable)?;
+                if user["details"]["resourceOwner"] != id || !seen.insert(user_id.to_owned()) {
+                    return Err(DirectoryError::Unavailable);
+                }
+                if user_id != subject || user.get("machine").is_some() {
+                    foreign = true;
+                } else {
+                    protected = protected_invitee(user)?;
+                }
+            }
+            if seen.len() == total {
+                // A foreign account always takes precedence over staff approval.
+                if foreign {
+                    return Err(DirectoryError::ForeignAccount);
+                }
+                if protected && !allow_verified {
+                    return Err(DirectoryError::VerifiedAccount);
+                }
+                return Ok(seen);
+            }
+        }
+        Err(DirectoryError::Unavailable)
+    }
+
+    // Authentication methods include MFA. Also check the underlying links
+    // and passkeys, including credentials not yet usable for login.
+    async fn has_credentials(&self, subject: &str) -> Result<bool, DirectoryError> {
+        let search = json!({"query":{"limit":1}});
+        for (path, body, field) in [
+            ("links/_search", Some(&search), "result"),
+            ("passkeys/_search", Some(&search), "result"),
+            ("authentication_methods", None, "authMethodTypes"),
+        ] {
+            let method = if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            let response = self
+                .request(
+                    method,
+                    &format!("{USERS}/{subject}/{path}"),
+                    body,
+                    Operation::Read,
+                )
+                .await
+                .map_err(|_| DirectoryError::Unavailable)?;
+            let details = &response["details"];
+            match response.get(field) {
+                Some(Value::Array(entries)) if !entries.is_empty() => return Ok(true),
+                Some(Value::Array(_)) | None => {}
+                _ => return Err(DirectoryError::Unavailable),
+            }
+            // ProtoJSON omits zero totals and empty repeated fields.
+            if !details["timestamp"].as_str().is_some_and(|s| !s.is_empty())
+                || details.get("totalResult").is_some_and(|v| v != "0")
+            {
+                return Err(DirectoryError::Unavailable);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn check_removal(
+        &self,
+        id: &str,
+        subject: &str,
+        allow_verified: bool,
+    ) -> Result<(), DirectoryError> {
+        let first = self.removal_users(id, subject, allow_verified).await?;
+        // Give the search projection time to catch up with late invite writes.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if first.contains(subject) && self.has_credentials(subject).await? && !allow_verified {
+            return Err(DirectoryError::VerifiedAccount);
+        }
+        let last = self.removal_users(id, subject, allow_verified).await?;
+        // The derived subject is known even if Core never received the invite result.
+        match self
+            .request(
+                Method::GET,
+                &format!("{USERS}/{subject}"),
+                None,
+                Operation::Read,
+            )
+            .await
+        {
+            Ok(response) => {
+                let user = &response["user"];
+                if user["userId"] != subject || user["details"]["resourceOwner"] != id {
+                    return Err(DirectoryError::Unavailable);
+                }
+                if user.get("machine").is_some() {
+                    return Err(DirectoryError::ForeignAccount);
+                }
+                if protected_invitee(user)? && !allow_verified {
+                    return Err(DirectoryError::VerifiedAccount);
+                }
+                if !last.contains(subject) {
+                    return Err(DirectoryError::Unavailable);
+                }
+            }
+            Err(DirectoryError::NotFound) if !last.contains(subject) => {}
+            _ => return Err(DirectoryError::Unavailable),
+        }
+        if first != last {
+            return Err(DirectoryError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn removal_organization_id(&self, key: &str) -> Result<String, DirectoryError> {
+        let derivation = self.invitations.as_ref().ok_or(DirectoryError::Forbidden)?;
+        if !invitation_key(key) {
+            return Err(DirectoryError::Invalid);
+        }
+        Ok(derivation.organization(self.origin.as_str(), key))
+    }
+
     pub async fn remove_account(
         &self,
         provisioning_key: &str,
+        allow_verified_accounts: bool,
     ) -> Result<OrganizationAccountRemoval, DirectoryError> {
         let derivation = self.invitations.as_ref().ok_or(DirectoryError::Forbidden)?;
-        if !invitation_key(provisioning_key) {
-            return Err(DirectoryError::Invalid);
-        }
-        let id = derivation.organization(self.origin.as_str(), provisioning_key);
+        let id = self.removal_organization_id(provisioning_key)?;
         let _serialized = INVITATION_LOCK.lock().await;
         let removed = match self.wait_for_organization(&id).await {
             Ok(_) => {
-                // Zitadel cascades organization deletion to its accounts.
+                let subject = derivation.subject(self.origin.as_str(), provisioning_key);
+                self.check_removal(&id, &subject, allow_verified_accounts)
+                    .await?;
+                // No conditional DELETE in Zitadel. Verification can still race this write.
                 self.delete_organization(&id).await?;
                 true
             }
@@ -920,6 +1093,25 @@ fn organization(data: &Value) -> Result<ExternalOrganization, DirectoryError> {
     })
 }
 
+fn protected_invitee(user: &Value) -> Result<bool, DirectoryError> {
+    let human = &user["human"];
+    let email = &human["email"];
+    if !email["email"].as_str().is_some_and(|s| !s.is_empty())
+        || human.get("phone").is_some_and(|phone| !phone.is_object())
+    {
+        return Err(DirectoryError::Unavailable);
+    }
+    // ProtoJSON omits false. Even a pending invitation is ACTIVE.
+    let verified = |contact: &Value| match contact.get("isVerified") {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => Err(DirectoryError::Unavailable),
+    };
+    let email_verified = verified(email)?;
+    let phone_verified = verified(&human["phone"])?;
+    Ok(email_verified || phone_verified || human.get("passwordChanged").is_some())
+}
+
 fn member(data: &Value) -> Option<DirectoryMember> {
     let human = data["human"].as_object()?;
     let profile = human.get("profile")?;
@@ -1134,6 +1326,8 @@ mod tests {
         rival: bool,
         verified_on_create: bool,
         verify_on_search: bool,
+        pages: VecDeque<(usize, Value)>,
+        credential: Option<&'static str>,
         /// Metadata keys of deleted organizations. Zitadel v4.21 keeps such a
         /// key hidden when an organization with the same ID writes it again.
         stale: HashSet<(String, String)>,
@@ -1308,9 +1502,14 @@ mod tests {
         Json(reply)
     }
 
-    async fn search_users(State(mock): Shared, Json(body): Json<Value>) -> Json<Value> {
+    async fn search_users(State(mock): Shared, Json(body): Json<Value>) -> Reply {
         let query = &body["queries"][0];
         let mut mock = mock.lock().unwrap();
+        mock.fault("users")?;
+        if let Some((offset, page)) = mock.pages.pop_front() {
+            assert_eq!(body["query"]["offset"], offset.to_string());
+            return Ok(Json(page));
+        }
         if mock.verify_on_search && query.get("emailQuery").is_some() {
             for user in mock.users.values_mut() {
                 user["human"]["email"]["isVerified"] = json!(true);
@@ -1340,11 +1539,33 @@ mod tests {
         if !found.is_empty() {
             reply["result"] = json!(found);
         }
-        Json(reply)
+        Ok(Json(reply))
+    }
+
+    async fn credentials(
+        State(mock): Shared,
+        axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    ) -> Reply {
+        let mut mock = mock.lock().unwrap();
+        mock.fault("credentials")?;
+        let mut reply = json!({"details":{"timestamp":"2026-01-01T00:00:00Z"}});
+        if mock
+            .credential
+            .is_some_and(|path| uri.path().ends_with(path))
+        {
+            reply["details"]["totalResult"] = json!("1");
+            if uri.path().ends_with("authentication_methods") {
+                reply["authMethodTypes"] = json!(["AUTHENTICATION_METHOD_TYPE_TOTP"]);
+            } else {
+                reply["result"] = json!([{}]);
+            }
+        }
+        Ok(Json(reply))
     }
 
     async fn user(State(mock): Shared, Route(id): Route<String>) -> Reply {
         let mut mock = mock.lock().unwrap();
+        mock.fault("user")?;
         let visible = mock.seen(&id);
         let user = mock
             .users
@@ -1417,6 +1638,9 @@ mod tests {
             .route("/v2/users/new", post(create_user))
             .route("/v2/users/{id}", get(user).delete(delete_user))
             .route("/v2/users/{id}/invite_code", post(invite_code))
+            .route("/v2/users/{id}/links/_search", post(credentials))
+            .route("/v2/users/{id}/passkeys/_search", post(credentials))
+            .route("/v2/users/{id}/authentication_methods", get(credentials))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -1595,7 +1819,7 @@ mod tests {
             assert_eq!(mock.organizations.len(), 1);
             assert!(mock.codes.is_empty());
         }
-        assert!(directory.remove_account(KEY).await.unwrap().removed);
+        assert!(directory.remove_account(KEY, false).await.unwrap().removed);
         assert_eq!(
             state.lock().unwrap().users.keys().collect::<Vec<_>>(),
             ["rival"]
@@ -1824,7 +2048,7 @@ mod tests {
             directory.invite_account(&request).await,
             Err(DirectoryError::Conflict)
         );
-        let removal = directory.remove_account(KEY).await.unwrap();
+        let removal = directory.remove_account(KEY, false).await.unwrap();
         assert!(removal.removed);
         assert_eq!(
             removal.external_organization_id,
@@ -1878,7 +2102,7 @@ mod tests {
         let (state, _, directory) = zitadel().await;
         state.lock().unwrap().lag = 1;
         directory.invite_account(&invite(KEY)).await.unwrap();
-        assert!(directory.remove_account(KEY).await.unwrap().removed);
+        assert!(directory.remove_account(KEY, false).await.unwrap().removed);
         assert!(state.lock().unwrap().organizations.is_empty());
 
         // Not visible in time: uncertain, and the retry finds the same account.
@@ -1912,6 +2136,218 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unverified_colleague_on_later_page_blocks_even_staff_removal() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        let id = &invitee.external_organization_id;
+        {
+            let mut mock = state.lock().unwrap();
+            mock.add_user("colleague@example.test", id, "other@example.test");
+            mock.users.get_mut(&invitee.subject).unwrap()["human"]["email"]["isVerified"] =
+                json!(true);
+            let first = mock.users[&invitee.subject].clone();
+            let second = mock.users["colleague@example.test"].clone();
+            mock.pages.extend([
+                (0, json!({"details":{"totalResult":"2"},"result":[first]})),
+                (1, json!({"details":{"totalResult":"2"},"result":[second]})),
+            ]);
+        }
+        assert_eq!(
+            directory.remove_account(KEY, false).await,
+            Err(DirectoryError::ForeignAccount)
+        );
+        {
+            let mock = state.lock().unwrap();
+            assert!(mock.pages.is_empty());
+            assert!(mock.organizations.contains_key(id));
+            assert_eq!(mock.users.len(), 2);
+            assert!(mock.marked(id));
+        }
+        assert_eq!(
+            directory.remove_account(KEY, true).await,
+            Err(DirectoryError::ForeignAccount)
+        );
+        let mock = state.lock().unwrap();
+        assert_eq!(mock.users.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn machine_joining_between_scans_blocks_staff_removal() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        {
+            let mut mock = state.lock().unwrap();
+            let first = mock.users[&invitee.subject].clone();
+            mock.pages
+                .push_back((0, json!({"details":{"totalResult":"1"},"result":[first]})));
+            mock.users.insert("machine".into(), json!({
+                "userId":"machine","details":{"resourceOwner":invitee.external_organization_id},"machine":{}
+            }));
+        }
+        for allow in [true, false] {
+            assert_eq!(
+                directory.remove_account(KEY, allow).await,
+                Err(DirectoryError::ForeignAccount)
+            );
+        }
+        let mock = state.lock().unwrap();
+        assert_eq!(mock.users.len(), 2);
+        assert!(
+            mock.organizations
+                .contains_key(&invitee.external_organization_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_total_or_more_than_fifty_pages_fails_closed() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        let page = |i: usize, total: usize| {
+            (
+                i,
+                json!({
+                    "details":{"totalResult":total.to_string()},
+                    "result":[{"userId":format!("u{i}"),"details":{"resourceOwner":invitee.external_organization_id},"machine":{}}]
+                }),
+            )
+        };
+        state.lock().unwrap().pages.extend([page(0, 2), page(1, 3)]);
+        assert_eq!(
+            directory.remove_account(KEY, true).await,
+            Err(DirectoryError::Unavailable)
+        );
+        state
+            .lock()
+            .unwrap()
+            .pages
+            .extend((0..51).map(|i| page(i, 51)));
+        assert_eq!(
+            directory.remove_account(KEY, true).await,
+            Err(DirectoryError::Unavailable)
+        );
+        let mock = state.lock().unwrap();
+        assert_eq!(mock.pages.len(), 1);
+        assert!(mock.users.contains_key(&invitee.subject));
+    }
+
+    #[tokio::test]
+    async fn failed_subject_or_credential_read_blocks_staff_removal() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        for operation in ["user", "credentials"] {
+            state
+                .lock()
+                .unwrap()
+                .fail(operation, Fault::Refuse(Status::FORBIDDEN));
+            assert_eq!(
+                directory.remove_account(KEY, true).await,
+                Err(DirectoryError::Unavailable)
+            );
+        }
+        assert!(state.lock().unwrap().users.contains_key(&invitee.subject));
+    }
+
+    #[tokio::test]
+    async fn phone_idp_passkey_and_mfa_protect_the_invitee() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        for path in [
+            "links/_search",
+            "passkeys/_search",
+            "authentication_methods",
+        ] {
+            state.lock().unwrap().credential = Some(path);
+            assert_eq!(
+                directory.remove_account(KEY, false).await,
+                Err(DirectoryError::VerifiedAccount)
+            );
+        }
+        {
+            let mut mock = state.lock().unwrap();
+            mock.credential = None;
+            mock.users.get_mut(&invitee.subject).unwrap()["human"]["phone"] =
+                json!({"isVerified":true});
+        }
+        assert_eq!(
+            directory.remove_account(KEY, false).await,
+            Err(DirectoryError::VerifiedAccount)
+        );
+        assert!(directory.remove_account(KEY, true).await.unwrap().removed);
+    }
+
+    #[tokio::test]
+    async fn removal_rechecks_sign_up_even_with_unverified_email() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        {
+            let mut mock = state.lock().unwrap();
+            let first = mock.users[&invitee.subject].clone();
+            mock.pages
+                .push_back((0, json!({"details":{"totalResult":"1"},"result":[first]})));
+            mock.users.get_mut(&invitee.subject).unwrap()["human"]["passwordChanged"] =
+                json!("2026-01-01T00:00:00Z");
+        }
+        assert_eq!(
+            directory.remove_account(KEY, false).await,
+            Err(DirectoryError::VerifiedAccount)
+        );
+        assert_eq!(state.lock().unwrap().users.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_listing_cannot_hide_a_verified_derived_subject() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        {
+            let mut mock = state.lock().unwrap();
+            let empty = json!({"details":{"timestamp":"2026-01-01T00:00:00Z"}});
+            mock.pages.extend([(0, empty.clone()), (0, empty)]);
+            mock.users.get_mut(&invitee.subject).unwrap()["human"]["email"]["isVerified"] =
+                json!(true);
+        }
+        assert_eq!(
+            directory.remove_account(KEY, false).await,
+            Err(DirectoryError::VerifiedAccount)
+        );
+        assert!(state.lock().unwrap().users.contains_key(&invitee.subject));
+    }
+
+    #[tokio::test]
+    async fn failed_or_incomplete_listing_never_authorizes_removal() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        let user = state.lock().unwrap().users[&invitee.subject].clone();
+        for allow in [false, true] {
+            state
+                .lock()
+                .unwrap()
+                .fail("users", Fault::Refuse(Status::FORBIDDEN));
+            assert_eq!(
+                directory.remove_account(KEY, allow).await,
+                Err(DirectoryError::Unavailable)
+            );
+            for page in [
+                json!({}),
+                json!({"details":{"totalResult":"2"}}),
+                json!({"details":{"totalResult":"2"},"result":[user,user]}),
+                json!({"details":{"totalResult":"1"},"result":[{}]}),
+            ] {
+                state.lock().unwrap().pages.push_back((0, page));
+                assert_eq!(
+                    directory.remove_account(KEY, allow).await,
+                    Err(DirectoryError::Unavailable)
+                );
+            }
+        }
+        let mock = state.lock().unwrap();
+        assert!(
+            mock.organizations
+                .contains_key(&invitee.external_organization_id)
+        );
+        assert!(mock.users.contains_key(&invitee.subject));
+    }
+
+    #[tokio::test]
     async fn removal_requires_invitation_provenance() {
         let (state, origin, directory) = zitadel().await;
 
@@ -1919,7 +2355,7 @@ mod tests {
         let staff = directory.ensure("spitzli-staff", "Staff").await.unwrap();
         assert!(staff.external_id.starts_with('9'));
         assert_eq!(
-            directory.remove_account("spitzli-staff").await,
+            directory.remove_account("spitzli-staff", false).await,
             Err(DirectoryError::Invalid)
         );
         for key in [KEY, "customer-invite-1"] {
@@ -1929,7 +2365,10 @@ mod tests {
             );
         }
         assert_eq!(
-            open(&origin, None, None).unwrap().remove_account(KEY).await,
+            open(&origin, None, None)
+                .unwrap()
+                .remove_account(KEY, false)
+                .await,
             Err(DirectoryError::Forbidden)
         );
 
@@ -1942,7 +2381,7 @@ mod tests {
             directory.invite_account(&invite(KEY)).await,
             Err(DirectoryError::Uncertain)
         );
-        assert!(directory.remove_account(KEY).await.unwrap().removed);
+        assert!(directory.remove_account(KEY, false).await.unwrap().removed);
 
         let tenant = InviteOrganizationAccountRequest {
             organization_name: "Tenant".into(),
@@ -1950,7 +2389,7 @@ mod tests {
         };
         let invited = directory.invite_account(&tenant).await.unwrap();
         let removal = directory
-            .remove_account("customer-invite-tenant")
+            .remove_account("customer-invite-tenant", false)
             .await
             .unwrap();
         assert!(removal.removed);
@@ -1960,7 +2399,7 @@ mod tests {
         );
         assert!(
             !directory
-                .remove_account("customer-invite-tenant")
+                .remove_account("customer-invite-tenant", false)
                 .await
                 .unwrap()
                 .removed
@@ -1969,7 +2408,7 @@ mod tests {
         assert_eq!(directory.invite_account(&tenant).await, Ok(invited));
         assert!(
             directory
-                .remove_account("customer-invite-tenant")
+                .remove_account("customer-invite-tenant", false)
                 .await
                 .unwrap()
                 .removed
@@ -2120,7 +2559,7 @@ mod tests {
             Ok(invited.clone())
         );
         assert_eq!(state.lock().unwrap().metadata[id].len(), 3);
-        assert!(directory.remove_account(KEY).await.unwrap().removed);
+        assert!(directory.remove_account(KEY, false).await.unwrap().removed);
     }
 
     #[tokio::test]
@@ -2149,7 +2588,7 @@ mod tests {
             directory.invite_account(&invite(KEY)).await,
             Err(DirectoryError::Conflict)
         );
-        assert!(directory.remove_account(KEY).await.unwrap().removed);
+        assert!(directory.remove_account(KEY, false).await.unwrap().removed);
     }
 
     #[tokio::test]
@@ -2191,10 +2630,10 @@ mod tests {
         directory.invite_account(&invite(KEY)).await.unwrap();
         state.lock().unwrap().fail("delete", Fault::Lose);
         assert_eq!(
-            directory.remove_account(KEY).await,
+            directory.remove_account(KEY, false).await,
             Err(DirectoryError::Uncertain)
         );
-        assert!(!directory.remove_account(KEY).await.unwrap().removed);
+        assert!(!directory.remove_account(KEY, false).await.unwrap().removed);
     }
 
     #[tokio::test]
@@ -2209,7 +2648,7 @@ mod tests {
             Err(DirectoryError::Uncertain)
         );
         assert_eq!(
-            directory.remove_account(KEY).await.unwrap(),
+            directory.remove_account(KEY, false).await.unwrap(),
             OrganizationAccountRemoval {
                 external_organization_id: derived(&origin, KEY).external_organization_id,
                 removed: false,
@@ -2251,8 +2690,21 @@ mod tests {
         input.context = Some(wire::provider_common::RequestContext {
             request_id: "audit-test".into(),
         });
-        service.invite_organization_account(input).await.unwrap();
+        let context = input.context.clone();
+        let invitation = service.invite_organization_account(input).await.unwrap();
+        service
+            .remove_organization_account(wire::identity::RemoveOrganizationAccountRequest {
+                provisioning_key: KEY.into(),
+                context,
+                allow_verified_accounts: false,
+            })
+            .await
+            .unwrap();
         let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("external_organization_id=")
+                && text.contains(&invitation.external_organization_id)
+        );
         assert!(text.contains("succeeded=true") && text.contains("audit-test"));
         assert!(!text.contains("accepted=") && !text.contains(EMAIL) && !text.contains(KEY));
     }

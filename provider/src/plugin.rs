@@ -82,6 +82,8 @@ impl From<DirectoryError> for Error {
             DirectoryError::NotFound => Self::NotFound,
             DirectoryError::Forbidden => Self::Forbidden,
             DirectoryError::Conflict => Self::Conflict,
+            DirectoryError::VerifiedAccount => Self::VerifiedAccount,
+            DirectoryError::ForeignAccount => Self::ForeignAccount,
             DirectoryError::Unavailable | DirectoryError::Protocol => Self::Unavailable,
             DirectoryError::Uncertain => Self::Uncertain,
         }
@@ -257,7 +259,9 @@ impl Provider for Zitadel {
             if !self.directory()?.can_invite() {
                 return Err(Error::Unsupported);
             }
-            Ok(wire::identity::OrganizationAccountInvitationSupport {})
+            Ok(wire::identity::OrganizationAccountInvitationSupport {
+                removal_guard: true,
+            })
         })
     }
 
@@ -285,12 +289,17 @@ impl Provider for Zitadel {
     ) -> Call<'_, wire::identity::OrganizationAccountRemoval> {
         Box::pin(async move {
             let context = input.context.as_ref().ok_or(Error::Invalid)?;
-            let result = self
-                .directory()?
-                .remove_account(&input.provisioning_key)
+            let directory = self.directory()?;
+            let organization_id = directory
+                .removal_organization_id(&input.provisioning_key)
+                .ok();
+            let result = directory
+                .remove_account(&input.provisioning_key, input.allow_verified_accounts)
                 .await;
             tracing::info!(
                 request_id = context.request_id,
+                external_organization_id = organization_id.as_deref(),
+                allow_verified_accounts = input.allow_verified_accounts,
                 outcome = match &result {
                     Ok(removal) if removal.removed => "removed",
                     Ok(_) => "absent",

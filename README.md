@@ -92,10 +92,30 @@ Ordinary provisioning is unchanged.
 
 ### Removal and limits
 
-- Explicit removal targets only the derived organization ID. Zitadel deletes
-  its contents, including verified accounts and any members added later.
-  Metadata, organization name and invitation status cannot veto removal.
-  Use these dedicated organizations only for the corresponding tenant.
+- Before **every** removal, call `CheckOrganizationAccountInvitations` on
+  the target provider and require `removal_guard: true`. Older providers
+  ignore field 3 and can delete the whole organization without checking.
+  Keep all replicas on a guarded version before enabling removals.
+- Removal targets only the derived organization. Any account other than
+  the derived invitee, including a machine or an unverified human, blocks
+  removal with `FAILED_PRECONDITION` and `spitzli-reason=foreign_account`.
+  Even staff approval cannot override this. Resolve it manually in Zitadel.
+- For the derived invitee, a verified email or phone, password change, IdP
+  link, passkey or registered authentication method (including MFA) blocks
+  removal with `FAILED_PRECONDITION` and `spitzli-reason=verified_account`.
+  Pending invitees are already `ACTIVE` in Zitadel 4.21. Core may set
+  `allow_verified_accounts` only after recording an explicit staff decision
+  for this invitee. The provider logs the request ID, derived organization
+  ID, override flag and outcome.
+- The provider scans users twice (at most 50 pages per scan) and checks the
+  derived subject directly before deletion, even when Core lacks the subject.
+  Failed, inconsistent or incomplete reads, including exceeding the page
+  limit, stop the operation before any write with `UNAVAILABLE` and
+  `spitzli-reason=removal_read_unavailable`. If a deletion may have committed,
+  a failed confirmation returns `ABORTED` (uncertain outcome).
+  Zitadel has no atomic check-and-delete. Projection lag can hide a change
+  from both scans, and a user can join or verify between the final check
+  and deletion. Use dedicated organizations only for the corresponding tenant.
 - A confirmed deletion returns `removed: true`. If the organization is absent
   after about 850 ms of visibility retries, removal returns `removed: false`,
   including when creation never happened or a previous delete response was
@@ -134,6 +154,11 @@ reuse the settings credential.
 | --- | --- | --- |
 | Directory read | `IAM_USER_MANAGER` | `org.global.read`, `user.global.read` |
 | Provisioning, invitations, removal | `IAM_ORG_MANAGER` | `org.create`, `org.write`, `org.delete`, `org.global.read`, `user.write`, `user.delete`, `user.global.read` |
+
+The removal guard requires **instance-wide** `user.global.read`. A partial
+view of users can hide accounts that would be deleted. The directory
+credential must also be able to read the invitee's IdP links, passkeys and
+authentication methods through the v2 API. A denied read blocks deletion.
 
 `IAM_ORG_MANAGER` is the recommended role for the full feature set. In Zitadel
 v4.21, `IAM_OWNER` and `SELF_MANAGEMENT_GLOBAL` also hold `org.create`.
