@@ -82,6 +82,7 @@ impl From<DirectoryError> for Error {
             DirectoryError::NotFound => Self::NotFound,
             DirectoryError::Forbidden => Self::Forbidden,
             DirectoryError::Conflict => Self::Conflict,
+            DirectoryError::VerifiedAccount => Self::VerifiedAccount,
             DirectoryError::Unavailable | DirectoryError::Protocol => Self::Unavailable,
             DirectoryError::Uncertain => Self::Uncertain,
         }
@@ -287,10 +288,11 @@ impl Provider for Zitadel {
             let context = input.context.as_ref().ok_or(Error::Invalid)?;
             let result = self
                 .directory()?
-                .remove_account(&input.provisioning_key)
+                .remove_account(&input.provisioning_key, input.allow_verified_accounts)
                 .await;
             tracing::info!(
                 request_id = context.request_id,
+                allow_verified_accounts = input.allow_verified_accounts,
                 outcome = match &result {
                     Ok(removal) if removal.removed => "removed",
                     Ok(_) => "absent",

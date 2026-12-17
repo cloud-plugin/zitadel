@@ -210,6 +210,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert!(
             !plugin
                 .remove_organization_account(RemoveOrganizationAccountRequest {
+                    allow_verified_accounts: false,
                     provisioning_key: rival.provisioning_key.clone(),
                     context: Some(context()),
                 })
@@ -332,8 +333,26 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         );
 
         let removal = RemoveOrganizationAccountRequest {
+            allow_verified_accounts: false,
             provisioning_key: invite.provisioning_key.clone(),
             context: Some(context()),
+        };
+        assert_eq!(
+            plugin.remove_organization_account(removal.clone()).await,
+            Err(Error::VerifiedAccount)
+        );
+        assert!(names().await?.contains(&invite.organization_name));
+        assert!(
+            plugin
+                .get_account(AccountRef {
+                    subject: prepared.subject.clone()
+                })
+                .await?
+                .email_verified
+        );
+        let removal = RemoveOrganizationAccountRequest {
+            allow_verified_accounts: true,
+            ..removal
         };
         // Tenant-writable metadata must not veto an explicit removal.
         let metadata_url = format!(
@@ -379,6 +398,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert_eq!(
             plugin
                 .remove_organization_account(RemoveOrganizationAccountRequest {
+                    allow_verified_accounts: false,
                     provisioning_key: "spitzli-local-test-org".into(),
                     context: Some(context()),
                 })
@@ -401,6 +421,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         );
         assert!(names().await?.contains(&rival.organization_name));
         let removal = RemoveOrganizationAccountRequest {
+            allow_verified_accounts: false,
             provisioning_key: rival.provisioning_key.clone(),
             context: Some(context()),
         };
@@ -430,6 +451,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert!(
             plugin
                 .remove_organization_account(RemoveOrganizationAccountRequest {
+                    allow_verified_accounts: false,
                     provisioning_key: invite.provisioning_key.clone(),
                     context: Some(context()),
                 })

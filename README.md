@@ -92,10 +92,22 @@ Ordinary provisioning is unchanged.
 
 ### Removal and limits
 
-- Explicit removal targets only the derived organization ID. Zitadel deletes
-  its contents, including verified accounts and any members added later.
-  Metadata, organization name and invitation status cannot veto removal.
-  Use these dedicated organizations only for the corresponding tenant.
+- Removal targets only the derived organization ID. Zitadel cascades deletion
+  to every account, including users added after the invitation. By default
+  the provider refuses the entire operation without writes if any human has
+  a verified email or a password change on record (`human.passwordChanged`).
+  Accepting the invitation verifies the email. Even pending invitations are
+  `ACTIVE` in Zitadel 4.21, so that state alone cannot establish sign-up.
+  Core receives `FAILED_PRECONDITION` with `spitzli-reason=verified_account`.
+  Only an explicit, audited staff decision may set `allow_verified_accounts`
+  to true. Core must record that decision before calling the provider.
+- The provider scans all user pages twice and cross-checks the derived
+  subject immediately before deletion, even when Core lacks the subject.
+  Failed, inconsistent or incomplete reads return `UNAVAILABLE` with
+  `spitzli-reason=removal_read_unavailable` even with staff approval.
+  Zitadel has no atomic check-and-delete. Projection lag can hide a change
+  from both scans, and a user can join or verify between the final check
+  and deletion. Use dedicated organizations only for the corresponding tenant.
 - A confirmed deletion returns `removed: true`. If the organization is absent
   after about 850 ms of visibility retries, removal returns `removed: false`,
   including when creation never happened or a previous delete response was
