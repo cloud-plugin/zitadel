@@ -153,6 +153,13 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             .check_organization_account_invitations(DescribeRequest {})
             .await
             .context("invitation capability")?;
+        let remove = async |request| {
+            let support = plugin
+                .check_organization_account_invitations(DescribeRequest {})
+                .await?;
+            assert!(support.removal_guard);
+            plugin.remove_organization_account(request).await
+        };
         let invite = InviteOrganizationAccountRequest {
             provisioning_key: "organization-invite-1234567890abcdef1234567890abcdef".into(),
             organization_name: "Spitzli invitation acceptance".into(),
@@ -208,14 +215,13 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             Err(Error::Conflict)
         );
         assert!(
-            !plugin
-                .remove_organization_account(RemoveOrganizationAccountRequest {
-                    allow_verified_accounts: false,
-                    provisioning_key: rival.provisioning_key.clone(),
-                    context: Some(context()),
-                })
-                .await?
-                .removed
+            !remove(RemoveOrganizationAccountRequest {
+                allow_verified_accounts: false,
+                provisioning_key: rival.provisioning_key.clone(),
+                context: Some(context()),
+            })
+            .await?
+            .removed
         );
         let names = || async {
             let page = plugin
@@ -338,7 +344,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             context: Some(context()),
         };
         assert_eq!(
-            plugin.remove_organization_account(removal.clone()).await,
+            remove(removal.clone()).await,
             Err(Error::VerifiedAccount)
         );
         assert!(names().await?.contains(&invite.organization_name));
@@ -368,8 +374,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             .send()
             .await?
             .error_for_status()?;
-        let removed = plugin
-            .remove_organization_account(removal.clone())
+        let removed = remove(removal.clone())
             .await
             .context("remove tenant organization")?;
         assert!(removed.removed);
@@ -386,7 +391,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             Err(Error::NotFound)
         );
         // Idempotent; the home organization is untouched.
-        assert!(!plugin.remove_organization_account(removal).await?.removed);
+        assert!(!remove(removal).await?.removed);
         plugin
             .get_organization(OrganizationRef {
                 external_id: home.clone(),
@@ -396,13 +401,12 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         // Only invitation keys remove anything. The organization provisioned
         // above is out of reach, and so is a key that was never invited.
         assert_eq!(
-            plugin
-                .remove_organization_account(RemoveOrganizationAccountRequest {
-                    allow_verified_accounts: false,
-                    provisioning_key: "spitzli-local-test-org".into(),
-                    context: Some(context()),
-                })
-                .await,
+            remove(RemoveOrganizationAccountRequest {
+                allow_verified_accounts: false,
+                provisioning_key: "spitzli-local-test-org".into(),
+                context: Some(context()),
+            })
+            .await,
             Err(Error::Invalid)
         );
         assert!(
@@ -425,13 +429,8 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             provisioning_key: rival.provisioning_key.clone(),
             context: Some(context()),
         };
-        assert!(
-            plugin
-                .remove_organization_account(removal.clone())
-                .await?
-                .removed
-        );
-        assert!(!plugin.remove_organization_account(removal).await?.removed);
+        assert!(remove(removal.clone()).await?.removed);
+        assert!(!remove(removal).await?.removed);
         assert!(!names().await?.contains(&rival.organization_name));
         // A removed key can be invited again.
         let again = plugin
@@ -448,15 +447,79 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                 .await?
                 .email_verified
         );
-        assert!(
-            plugin
-                .remove_organization_account(RemoveOrganizationAccountRequest {
-                    allow_verified_accounts: false,
+        // A machine created after the invitation must survive even staff approval.
+        let machine: Value = client
+            .post(format!("{issuer}/v2/users/new"))
+            .bearer_auth(pat.trim())
+            .json(&serde_json::json!({
+                "organizationId": again.external_organization_id,
+                "username": "guard-machine", "machine": {"name": "Guard machine"}
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let machine_id = machine["id"].as_str().context("missing machine ID")?;
+        let machine_url = format!("{issuer}/v2/users/{machine_id}");
+        let wait_for_machine = async |expected: bool| -> anyhow::Result<()> {
+            let query = serde_json::json!({
+                "queries":[{"organizationIdQuery":{"organizationId":again.external_organization_id}}]
+            });
+            for _ in 0..30 {
+                let users: Value = client
+                    .post(format!("{issuer}/v2/users"))
+                    .bearer_auth(pat.trim())
+                    .json(&query)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if let Some(users) = users["result"].as_array()
+                    && users.iter().any(|u| u["userId"] == again.subject)
+                    && users.iter().any(|u| u["userId"] == machine_id) == expected
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            anyhow::bail!("machine visibility did not converge");
+        };
+        wait_for_machine(true).await?;
+        for allow_verified_accounts in [false, true] {
+            assert_eq!(
+                remove(RemoveOrganizationAccountRequest {
+                    allow_verified_accounts,
                     provisioning_key: invite.provisioning_key.clone(),
                     context: Some(context()),
                 })
-                .await?
-                .removed
+                .await,
+                Err(Error::ForeignAccount)
+            );
+        }
+        client
+            .get(&machine_url)
+            .bearer_auth(pat.trim())
+            .send()
+            .await?
+            .error_for_status()?;
+        // Simulate manual resolution in the disposable directory.
+        client
+            .delete(machine_url)
+            .bearer_auth(pat.trim())
+            .send()
+            .await?
+            .error_for_status()?;
+        wait_for_machine(false).await?;
+        assert!(
+            remove(RemoveOrganizationAccountRequest {
+                allow_verified_accounts: false,
+                provisioning_key: invite.provisioning_key.clone(),
+                context: Some(context()),
+            })
+            .await?
+            .removed
         );
 
         let key = SettingKey {
