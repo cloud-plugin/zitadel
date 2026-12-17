@@ -66,12 +66,15 @@ impl Directory {
             "organization invitations require an application name and provisioning permission"
         );
         anyhow::ensure!(
-            config.invitation_url_template.as_ref().is_none_or(|template| {
-                config.invitation_application_name.is_some()
-                    && template.len() <= 500
-                    && template.contains("{{.Code}}")
-                    && Url::parse(template).is_ok_and(|url| url.scheme() == "https")
-            }),
+            config
+                .invitation_url_template
+                .as_ref()
+                .is_none_or(|template| {
+                    config.invitation_application_name.is_some()
+                        && template.len() <= 500
+                        && template.contains("{{.Code}}")
+                        && Url::parse(template).is_ok_and(|url| url.scheme() == "https")
+                }),
             "the invitation URL template must be an HTTPS URL with {{{{.Code}}}}"
         );
         let token = private_token(&config.token_file)?;
@@ -260,6 +263,18 @@ impl Directory {
             .invitation_application_name
             .as_ref()
             .ok_or(DirectoryError::Forbidden)?;
+        let text = |value: &str, max: usize| {
+            (1..=max).contains(&value.chars().count())
+                && value.trim() == value
+                && !value.chars().any(char::is_control)
+        };
+        if !text(&input.given_name, 200)
+            || !text(&input.family_name, 200)
+            || !text(&input.email, 254)
+            || !input.email.contains('@')
+        {
+            return Err(DirectoryError::Invalid);
+        }
         let key = &input.provisioning_key;
         // The prefix separates these account IDs from provisioned organization IDs.
         let subject = format!("85{}", provisioned_id(self.origin.as_str(), key));
@@ -283,12 +298,13 @@ impl Directory {
                     true,
                 )
                 .await;
-            match created {
-                Ok(response) if response["id"] == subject => {}
+            let ambiguous = match created {
+                Ok(response) if response["id"] == subject => DirectoryError::Uncertain,
                 Ok(_) => return Err(DirectoryError::Uncertain),
-                Err(DirectoryError::Conflict | DirectoryError::Uncertain) => {}
+                // A conflict can also be this email or username in use elsewhere.
+                Err(error @ (DirectoryError::Conflict | DirectoryError::Uncertain)) => error,
                 Err(error) => return Err(error),
-            }
+            };
             // Read only the pinned subject after an ambiguous create response.
             for delay in [0, 100, 250] {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -296,6 +312,9 @@ impl Directory {
                 if existing.is_ok() {
                     break;
                 }
+            }
+            if existing == Err(DirectoryError::NotFound) {
+                return Err(ambiguous);
             }
         }
         let existing = existing?;
@@ -310,10 +329,9 @@ impl Directory {
         {
             return Err(DirectoryError::Conflict);
         }
-        if input.send_invitation {
-            if email["isVerified"] == true {
-                return Err(DirectoryError::Conflict);
-            }
+        // A verified email means the invitation was already accepted, so a
+        // retry with the same key succeeds without issuing a new code.
+        if input.send_invitation && email["isVerified"] != true {
             let mut send = json!({"applicationName": application_name});
             if let Some(template) = &self.invitation_url_template {
                 send["urlTemplate"] = json!(template);
@@ -551,17 +569,33 @@ fn provisioned_id(issuer: &str, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        collections::HashMap,
+        os::unix::fs::PermissionsExt,
+        sync::{Arc, Mutex},
+    };
+
+    use axum::{
+        Json, Router,
+        extract::{Path as Route, State},
+        http::StatusCode as Status,
+        routing::{get, post},
+    };
 
     use super::*;
 
-    #[test]
-    fn invitation_url_template_must_be_https_with_code() {
-        let dir = std::env::temp_dir().join(format!("zitadel-template-{}", std::process::id()));
+    fn token_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zitadel-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let token = dir.join("token");
         std::fs::write(&token, "fixture-token-fixture-token-fixture-token").unwrap();
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        token
+    }
+
+    #[test]
+    fn invitation_url_template_must_be_https_with_code() {
+        let token = token_file("template");
         let open = |template: Option<&str>, name: Option<&str>| {
             Directory::open(
                 Url::parse("https://zitadel.example").unwrap(),
@@ -575,11 +609,185 @@ mod tests {
             .map(|directory| directory.invitation_url_template)
         };
         let good = "https://login.example/ui/v2/login/verify?userId={{.UserID}}&code={{.Code}}&invite=true";
-        assert_eq!(open(Some(good), Some("App")).unwrap().as_deref(), Some(good));
+        assert_eq!(
+            open(Some(good), Some("App")).unwrap().as_deref(),
+            Some(good)
+        );
         assert!(open(None, Some("App")).unwrap().is_none());
         assert!(open(Some("http://login.example/?code={{.Code}}"), Some("App")).is_err());
         assert!(open(Some("https://login.example/verify"), Some("App")).is_err());
         assert!(open(Some(good), None).is_err());
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// In-memory stand-in for the Zitadel v2 endpoints the invitation uses.
+    #[derive(Default)]
+    struct Mock {
+        organizations: HashMap<String, String>,
+        users: HashMap<String, Value>,
+        creates: usize,
+        codes: Vec<Value>,
+    }
+
+    type Shared = State<Arc<Mutex<Mock>>>;
+
+    async fn search(State(mock): Shared, Json(body): Json<Value>) -> Json<Value> {
+        let id = body["queries"][0]["idQuery"]["id"].as_str().unwrap();
+        let mock = mock.lock().unwrap();
+        Json(match mock.organizations.get(id) {
+            Some(name) => json!({"details":{},"result":[
+                {"id":id,"name":name,"state":"ORGANIZATION_STATE_ACTIVE"}]}),
+            None => json!({"details":{}}),
+        })
+    }
+
+    async fn create_organization(State(mock): Shared, Json(body): Json<Value>) -> Json<Value> {
+        let id = body["organizationId"].as_str().unwrap().to_owned();
+        let name = body["name"].as_str().unwrap().to_owned();
+        mock.lock().unwrap().organizations.insert(id.clone(), name);
+        Json(json!({"organizationId": id}))
+    }
+
+    async fn user(State(mock): Shared, Route(id): Route<String>) -> Result<Json<Value>, Status> {
+        let mock = mock.lock().unwrap();
+        let user = mock.users.get(&id).ok_or(Status::NOT_FOUND)?;
+        Ok(Json(json!({ "user": user })))
+    }
+
+    async fn create_user(
+        State(mock): Shared,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, Status> {
+        let mut mock = mock.lock().unwrap();
+        let email = &body["human"]["email"]["email"];
+        if body["human"]["email"]["returnCode"] != json!({})
+            || mock
+                .users
+                .values()
+                .any(|user| &user["human"]["email"]["email"] == email)
+        {
+            return Err(Status::CONFLICT);
+        }
+        let id = body["userId"].as_str().unwrap().to_owned();
+        mock.creates += 1;
+        mock.users.insert(
+            id.clone(),
+            json!({
+                "userId": id,
+                "state": "USER_STATE_ACTIVE",
+                "details": {"resourceOwner": body["organizationId"]},
+                "human": {
+                    "profile": body["human"]["profile"],
+                    "email": {"email": email, "isVerified": false},
+                },
+            }),
+        );
+        Ok(Json(json!({ "id": id })))
+    }
+
+    async fn invite_code(
+        State(mock): Shared,
+        Route(id): Route<String>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let mut mock = mock.lock().unwrap();
+        assert!(mock.users.contains_key(&id));
+        mock.codes.push(body);
+        Json(json!({"details":{}}))
+    }
+
+    #[tokio::test]
+    async fn invitation_is_idempotent_per_key() {
+        let state = Arc::new(Mutex::new(Mock::default()));
+        let app = Router::new()
+            .route("/v2/organizations/_search", post(search))
+            .route("/v2/organizations", post(create_organization))
+            .route("/v2/users/new", post(create_user))
+            .route("/v2/users/{id}", get(user))
+            .route("/v2/users/{id}/invite_code", post(invite_code))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let template = "https://login.example/ui/v2/login/verify?userId={{.UserID}}&code={{.Code}}&organization={{.OrgID}}&invite=true";
+        let open = |name: Option<&str>| {
+            Directory::open(
+                origin.clone(),
+                DirectoryConfig {
+                    token_file: token_file("invite"),
+                    allow_provisioning: true,
+                    invitation_application_name: name.map(Into::into),
+                    invitation_url_template: name.map(|_| template.into()),
+                },
+            )
+            .unwrap()
+        };
+        let request = InviteOrganizationAccountRequest {
+            provisioning_key: "organization-invite-0123456789abcdef0123456789abcdef".into(),
+            organization_name: "Muster GmbH · muster".into(),
+            email: "anna@example.test".into(),
+            given_name: "Anna".into(),
+            family_name: "Muster".into(),
+            context: None,
+            send_invitation: true,
+        };
+
+        let disabled = open(None);
+        assert!(!disabled.can_invite());
+        assert_eq!(
+            disabled.invite_account(&request).await,
+            Err(DirectoryError::Forbidden)
+        );
+
+        let directory = open(Some("Spitzli Cloud"));
+        let first = directory.invite_account(&request).await.unwrap();
+        assert_eq!(directory.invite_account(&request).await, Ok(first.clone()));
+        {
+            let mock = state.lock().unwrap();
+            assert_eq!(mock.organizations.len(), 1);
+            assert_eq!(
+                mock.organizations[&first.external_organization_id],
+                "Muster GmbH · muster"
+            );
+            assert_eq!(mock.creates, 1);
+            assert_eq!(mock.codes.len(), 2, "a retry replaces the code");
+            assert_eq!(
+                mock.codes[0],
+                json!({"sendCode":{"applicationName":"Spitzli Cloud","urlTemplate":template}})
+            );
+        }
+
+        // Same key, other inputs: never silently relinked.
+        let changed = InviteOrganizationAccountRequest {
+            email: "other@example.test".into(),
+            ..request.clone()
+        };
+        assert_eq!(
+            directory.invite_account(&changed).await,
+            Err(DirectoryError::Conflict)
+        );
+        // Another key whose email is already used elsewhere.
+        let taken = InviteOrganizationAccountRequest {
+            provisioning_key: "organization-invite-ffffffffffffffffffffffffffffffff".into(),
+            ..request.clone()
+        };
+        assert_eq!(
+            directory.invite_account(&taken).await,
+            Err(DirectoryError::Conflict)
+        );
+        let invalid = InviteOrganizationAccountRequest {
+            given_name: " ".into(),
+            ..request.clone()
+        };
+        assert_eq!(
+            directory.invite_account(&invalid).await,
+            Err(DirectoryError::Invalid)
+        );
+
+        // After acceptance a retry succeeds without a new code.
+        state.lock().unwrap().users.get_mut(&first.subject).unwrap()["human"]["email"]["isVerified"] =
+            json!(true);
+        assert_eq!(directory.invite_account(&request).await, Ok(first));
+        assert_eq!(state.lock().unwrap().codes.len(), 2);
+        server.abort();
     }
 }

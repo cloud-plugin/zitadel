@@ -25,3 +25,6 @@ url = { workspace = true, features = ["serde"] }
 wire.workspace = true
 yaml_serde.workspace = true
 hex = "0.4"
+
+[dev-dependencies]
+axum.workspace = true

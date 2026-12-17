@@ -274,14 +274,15 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                 .await?
                 .email_verified
         );
+        // A retry after acceptance is idempotent and issues no new code.
         assert_eq!(
             plugin
                 .invite_organization_account(InviteOrganizationAccountRequest {
                     send_invitation: true,
                     ..invite.clone()
                 })
-                .await,
-            Err(Error::Conflict)
+                .await?,
+            prepared
         );
 
         let removal = RemoveOrganizationAccountRequest {
