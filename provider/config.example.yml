@@ -22,4 +22,8 @@ authentication: true
 # directory:
 #   token_file: /run/secrets/zitadel-directory-pat
 #   allow_provisioning: false
-#   invitation_application_name: Pachtify360 # Enables customer invitations; an active mail provider is required.
+#   # Customer invitations, off unless set. Requires allow_provisioning and an
+#   # active Zitadel SMTP provider.
+#   invitation_application_name: Spitzli Cloud
+#   # Optional HTTPS Login V2 link; Zitadel fills in the placeholders.
+#   invitation_url_template: "https://auth.example.com/ui/v2/login/verify?userId={{.UserID}}&code={{.Code}}&organization={{.OrgID}}&invite=true"
