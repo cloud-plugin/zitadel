@@ -172,7 +172,10 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert_eq!(invitee.email, invite.email);
         assert!(!invitee.email_verified);
         assert_eq!(
-            plugin.invite_organization_account(invite.clone()).await?,
+            plugin
+                .invite_organization_account(invite.clone())
+                .await
+                .context("retry tenant invite")?,
             prepared
         );
         assert_eq!(
@@ -184,6 +187,36 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                 .await,
             Err(Error::Conflict)
         );
+        // Zitadel would accept the same email in a second organization. The
+        // provider must not: the pending account above already owns it, also
+        // under the other key prefix and with different casing.
+        let rival = InviteOrganizationAccountRequest {
+            provisioning_key: "customer-invite-2026.12:fedcba9876543210".into(),
+            organization_name: "Spitzli invitation rival".into(),
+            email: "Invitation@Example.test".into(),
+            ..invite.clone()
+        };
+        assert_eq!(
+            plugin.invite_organization_account(rival.clone()).await,
+            Err(Error::Conflict)
+        );
+        let names = || async {
+            let page = plugin
+                .list_organizations(ListOrganizationsRequest {
+                    page: Some(PageRequest {
+                        limit: 100,
+                        cursor: String::new(),
+                    }),
+                })
+                .await?;
+            anyhow::Ok(
+                page.organizations
+                    .into_iter()
+                    .map(|organization| organization.name)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(!names().await?.contains(&rival.organization_name));
 
         let mailbox = url::Url::parse(&std::env::var("SPITZLI_IDENTITY_FIXTURE_MAILBOX")?)?;
         assert_eq!(mailbox.host_str(), Some("127.0.0.1"));
@@ -193,7 +226,8 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                     send_invitation: true,
                     ..invite.clone()
                 })
-                .await?,
+                .await
+                .context("send tenant invite")?,
             prepared
         );
         let client = reqwest::Client::builder().no_proxy().build()?;
@@ -281,7 +315,8 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
                     send_invitation: true,
                     ..invite.clone()
                 })
-                .await?,
+                .await
+                .context("retry after acceptance")?,
             prepared
         );
 
@@ -314,6 +349,68 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             })
             .await
             .context("home organization survives removal")?;
+        // Only invitation keys remove anything. The organization provisioned
+        // above is out of reach, and so is a key that was never invited.
+        assert_eq!(
+            plugin
+                .remove_organization_account(RemoveOrganizationAccountRequest {
+                    provisioning_key: "spitzli-local-test-org".into(),
+                    context: Some(context()),
+                })
+                .await,
+            Err(Error::Invalid)
+        );
+        assert!(
+            names()
+                .await?
+                .contains(&"Spitzli plugin round-trip".to_owned())
+        );
+        // With the first account gone its email is free for the other key.
+        let second = plugin
+            .invite_organization_account(rival.clone())
+            .await
+            .context("invite under the customer prefix")?;
+        assert_ne!(
+            second.external_organization_id,
+            prepared.external_organization_id
+        );
+        assert!(names().await?.contains(&rival.organization_name));
+        let removal = RemoveOrganizationAccountRequest {
+            provisioning_key: rival.provisioning_key.clone(),
+            context: Some(context()),
+        };
+        assert!(
+            plugin
+                .remove_organization_account(removal.clone())
+                .await?
+                .removed
+        );
+        assert!(!plugin.remove_organization_account(removal).await?.removed);
+        assert!(!names().await?.contains(&rival.organization_name));
+        // A removed key can be invited again.
+        let again = plugin
+            .invite_organization_account(invite.clone())
+            .await
+            .context("invite a removed key again")?;
+        assert_eq!(again, prepared);
+        // The reused IDs start over: nothing of the accepted account remains.
+        assert!(
+            !plugin
+                .get_account(AccountRef {
+                    subject: again.subject.clone()
+                })
+                .await?
+                .email_verified
+        );
+        assert!(
+            plugin
+                .remove_organization_account(RemoveOrganizationAccountRequest {
+                    provisioning_key: invite.provisioning_key.clone(),
+                    context: Some(context()),
+                })
+                .await?
+                .removed
+        );
 
         let key = SettingKey {
             scope: home,
