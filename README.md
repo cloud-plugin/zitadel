@@ -92,14 +92,20 @@ Ordinary provisioning is unchanged.
 
 ### Removal and limits
 
-- Before **every** removal, call `CheckOrganizationAccountInvitations` on
-  the target provider and require `removal_guard: true`. Older providers
-  ignore field 3 and can delete the whole organization without checking.
-  Keep all replicas on a guarded version before enabling removals.
-- Removal targets only the derived organization. Any account other than
-  the derived invitee, including a machine or an unverified human, blocks
-  removal with `FAILED_PRECONDITION` and `spitzli-reason=foreign_account`.
-  Even staff approval cannot override this. Resolve it manually in Zitadel.
+Removal can delete **only the invited user**. The provider sends
+`DELETE /v2/users/{subject}` with the HMAC-derived subject. It never uses an
+ID taken from a listing as the target, deletes an organization or reactivates
+one. Foreign accounts cannot be deleted by this operation, even if a scan
+misses them.
+
+- Before **every** removal, call `CheckOrganizationAccountInvitations` and
+  require `removal_guard: true`. Upgrade every replica to this version.
+  Earlier guarded releases also advertise this capability but can still
+  delete entire organizations.
+- Any foreign account in the derived organization, including an unverified
+  human, or any machine account blocks removal before any write with
+  `FAILED_PRECONDITION` and `spitzli-reason=foreign_account`. Staff approval
+  cannot override this. Resolve it manually in Zitadel.
 - For the derived invitee, a verified email or phone, password change, IdP
   link, passkey or registered authentication method (including MFA) blocks
   removal with `FAILED_PRECONDITION` and `spitzli-reason=verified_account`.
@@ -107,24 +113,33 @@ Ordinary provisioning is unchanged.
   `allow_verified_accounts` only after recording an explicit staff decision
   for this invitee. The provider logs the request ID, derived organization
   ID, override flag and outcome.
-- The provider scans users twice (at most 50 pages per scan) and checks the
-  derived subject directly before deletion, even when Core lacks the subject.
-  Failed, inconsistent or incomplete reads, including exceeding the page
-  limit, stop the operation before any write with `UNAVAILABLE` and
-  `spitzli-reason=removal_read_unavailable`. If a deletion may have committed,
-  a failed confirmation returns `ABORTED` (uncertain outcome).
-  Zitadel has no atomic check-and-delete. Projection lag can hide a change
-  from both scans, and a user can join or verify between the final check
-  and deletion. Use dedicated organizations only for the corresponding tenant.
-- A confirmed deletion returns `removed: true`. If the organization is absent
-  after about 850 ms of visibility retries, removal returns `removed: false`,
-  including when creation never happened or a previous delete response was
-  lost. Transport failures remain retryable. Projection lag beyond the wait
-  can produce false absence. If an invite for this key may still commit,
-  treat this result as a snapshot and retry removal later.
-- A new invitation after removal reuses both IDs. Core must serialize
-  operations for the same key and suppress stale removals after success.
-  An old remove request cannot distinguish a newly created organization.
+- The 20-second deadline includes the mutex wait. Before writing, the
+  provider scans users twice (up to 50 pages per scan), waits 250 ms
+  between scans and checks the derived subject directly, including owner
+  and credentials. Failed, inconsistent or incomplete reads and less than
+  12 seconds left after preflight return `UNAVAILABLE` with
+  `spitzli-reason=removal_read_unavailable` without writing.
+- Both success outcomes return the key-derived organization ID. A confirmed
+  user deletion returns `removed: true`. An absent invitee returns
+  `removed: false`, including a retry after deletion. An unknown user
+  DELETE outcome returns `ABORTED` so Core retains the lease. Projection
+  lag can cause false absence. Retry if an earlier invitation may still
+  commit.
+- After deletion or observed absence, the provider rechecks membership in
+  the retained organization. It logs and leaves the organization unchanged
+  if users remain. It deactivates an active, empty organization and skips
+  deactivation if already inactive. Cleanup is best effort. A failed
+  rescan or deactivation logs a warning and leaves the user result intact.
+  An empty organization may remain active. A later removal can retry cleanup.
+- Empty deactivated organizations and their metadata remain in Zitadel by
+  design. Reusing the key cannot reactivate one. Core must serialize
+  operations for a key and suppress stale removals after success.
+- Zitadel has no atomic check-and-delete. An invitee can verify or register
+  credentials between the corresponding check and DELETE, or projection
+  lag can hide the change. Revoking the invitation can then delete that
+  invitee's own account. A user joining after the empty scan or hidden by
+  lag can have their organization deactivated, but their account survives.
+  On disposable 4.21.0, deactivation blocked new password sessions.
 - Replicas are supported, but route **all invitations and removals through
   one provider process**. The mutex only serializes operations within that
   process. Other writers can race the checks. Zitadel has no atomic
@@ -153,10 +168,10 @@ reuse the settings credential.
 | Feature | Instance role | Permissions used |
 | --- | --- | --- |
 | Directory read | `IAM_USER_MANAGER` | `org.global.read`, `user.global.read` |
-| Provisioning, invitations, removal | `IAM_ORG_MANAGER` | `org.create`, `org.write`, `org.delete`, `org.global.read`, `user.write`, `user.delete`, `user.global.read` |
+| Provisioning, invitations, removal | `IAM_ORG_MANAGER` | `org.create`, `org.write`, `org.global.read`, `user.write`, `user.delete`, `user.global.read` |
 
 The removal guard requires **instance-wide** `user.global.read`. A partial
-view of users can hide accounts that would be deleted. The directory
+view can hide accounts that should block removal. The directory
 credential must also be able to read the invitee's IdP links, passkeys and
 authentication methods through the v2 API. A denied read blocks deletion.
 
