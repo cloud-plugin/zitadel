@@ -306,7 +306,7 @@ impl Provider for Zitadel {
                     Err(_) => "failed",
                 },
                 error = ?result.as_ref().err(),
-                "Zitadel tenant organization removal requested"
+                "Zitadel invitee removal requested"
             );
             Ok(result?)
         })

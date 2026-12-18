@@ -376,7 +376,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             .error_for_status()?;
         let removed = remove(removal.clone())
             .await
-            .context("remove tenant organization")?;
+            .context("remove tenant invitee")?;
         assert!(removed.removed);
         assert_eq!(
             removed.external_organization_id,
@@ -431,22 +431,14 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         };
         assert!(remove(removal.clone()).await?.removed);
         assert!(!remove(removal).await?.removed);
-        assert!(!names().await?.contains(&rival.organization_name));
-        // A removed key can be invited again.
-        let again = plugin
-            .invite_organization_account(invite.clone())
-            .await
-            .context("invite a removed key again")?;
-        assert_eq!(again, prepared);
-        // The reused IDs start over: nothing of the accepted account remains.
-        assert!(
-            !plugin
-                .get_account(AccountRef {
-                    subject: again.subject.clone()
-                })
-                .await?
-                .email_verified
-        );
+        assert!(names().await?.contains(&rival.organization_name));
+        assert_eq!(plugin.invite_organization_account(invite.clone()).await, Err(Error::Uncertain));
+        let next = InviteOrganizationAccountRequest {
+            provisioning_key: "organization-invite-new-machine-test".into(),
+            organization_name: "Spitzli machine guard".into(),
+            ..invite.clone()
+        };
+        let again = plugin.invite_organization_account(next.clone()).await?;
         // A machine created after the invitation must survive even staff approval.
         let machine: Value = client
             .post(format!("{issuer}/v2/users/new"))
@@ -491,7 +483,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
             assert_eq!(
                 remove(RemoveOrganizationAccountRequest {
                     allow_verified_accounts,
-                    provisioning_key: invite.provisioning_key.clone(),
+                    provisioning_key: next.provisioning_key.clone(),
                     context: Some(context()),
                 })
                 .await,
@@ -515,7 +507,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
         assert!(
             remove(RemoveOrganizationAccountRequest {
                 allow_verified_accounts: false,
-                provisioning_key: invite.provisioning_key.clone(),
+                provisioning_key: next.provisioning_key.clone(),
                 context: Some(context()),
             })
             .await?
@@ -578,7 +570,7 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires disposable local Zitadel 4.21 with an instance admin PAT"]
-async fn removal_fence() -> anyhow::Result<()> {
+async fn invitee_only_removal() -> anyhow::Result<()> {
     use std::time::Duration;
     use zitadel_identity_provider::directory::DirectoryError;
 
@@ -603,38 +595,79 @@ async fn removal_fence() -> anyhow::Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let key = format!("organization-invite-{nonce}");
-    let invite = directory
-        .invite_account(&InviteOrganizationAccountRequest {
-            provisioning_key: key.clone(),
-            organization_name: format!("Removal {nonce}"),
-            email: format!("{nonce}@example.test"),
-            given_name: "Removal".into(),
-            family_name: "Test".into(),
-            context: Some(context()),
-            send_invitation: false,
-        })
-        .await
-        .unwrap();
-    let id = invite.external_organization_id;
-    let wait_for_state = async |active: bool| -> anyhow::Result<()> {
+    let invite = async || {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let key = format!("organization-invite-{nonce}");
+        let account = directory
+            .invite_account(&InviteOrganizationAccountRequest {
+                provisioning_key: key.clone(),
+                organization_name: format!("Removal {nonce}"),
+                email: format!("{nonce}@example.test"),
+                given_name: "Removal".into(),
+                family_name: "Test".into(),
+                context: Some(context()),
+                send_invitation: false,
+            })
+            .await
+            .unwrap();
+        (key, account.external_organization_id, account.subject)
+    };
+    let wait_for_state = async |id: &str, active: bool| -> anyhow::Result<()> {
         for _ in 0..100 {
-            if directory.get(&id).await.unwrap().active == active {
+            if directory
+                .get(id)
+                .await
+                .is_ok_and(|org| org.active == active)
+            {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         anyhow::bail!("organization state did not converge");
     };
-    wait_for_state(true).await?;
+
+    for already_inactive in [false, true] {
+        let (key, id, subject) = invite().await;
+        wait_for_state(&id, true).await?;
+        if already_inactive {
+            client
+                .post(origin.join(&format!("/v2/organizations/{id}/deactivate"))?)
+                .bearer_auth(pat.trim())
+                .send()
+                .await?
+                .error_for_status()?;
+            wait_for_state(&id, false).await?;
+        }
+        let result = directory.remove_account(&key, false).await.unwrap();
+        assert!(result.removed);
+        assert_eq!(result.external_organization_id, id);
+        wait_for_state(&id, false).await?;
+        assert_eq!(
+            directory.account(&subject).await,
+            Err(DirectoryError::NotFound)
+        );
+        let absent = directory.remove_account(&key, false).await.unwrap();
+        assert!(!absent.removed);
+        assert_eq!(absent.external_organization_id, id);
+        assert!(!directory.get(&id).await.unwrap().active);
+    }
+
+    let (key, id, subject) = invite().await;
+    wait_for_state(&id, true).await?;
+    directory.account(&subject).await.unwrap();
+    // Join just after the user DELETE, during the post-delete projection wait.
     let add_machine = async {
-        wait_for_state(false).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while directory.account(&subject).await != Err(DirectoryError::NotFound) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         let created: Value = client
             .post(origin.join("/v2/users/new")?)
             .bearer_auth(pat.trim())
             .json(&serde_json::json!({
-                "organizationId": id, "username": format!("late-{nonce}"),
+                "organizationId": id, "username": format!("late-{id}"),
                 "machine": {"name": "Late machine"}
             }))
             .send()
@@ -651,38 +684,23 @@ async fn removal_fence() -> anyhow::Result<()> {
     };
     let (result, machine) = tokio::join!(directory.remove_account(&key, true), add_machine);
     let machine_url = origin.join(&format!("/v2/users/{}", machine?))?;
-    assert_eq!(result, Err(DirectoryError::ForeignAccount));
-    wait_for_state(true).await?;
-    directory.account(&invite.subject).await.unwrap();
+    let result = result.unwrap();
+    assert!(result.removed);
+    assert_eq!(result.external_organization_id, id);
+    assert_eq!(
+        directory.account(&subject).await,
+        Err(DirectoryError::NotFound)
+    );
+    assert_eq!(
+        directory.remove_account(&key, true).await,
+        Err(DirectoryError::ForeignAccount)
+    );
+    assert!(directory.get(&id).await.unwrap().active);
     client
-        .get(machine_url.clone())
+        .get(machine_url)
         .bearer_auth(pat.trim())
         .send()
         .await?
         .error_for_status()?;
-    client
-        .delete(machine_url.clone())
-        .bearer_auth(pat.trim())
-        .send()
-        .await?
-        .error_for_status()?;
-    // The command can return while the user projection still contains the machine.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let response = client
-                .get(machine_url.clone())
-                .bearer_auth(pat.trim())
-                .send()
-                .await?;
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok::<_, reqwest::Error>(());
-            }
-            response.error_for_status()?;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    assert!(directory.remove_account(&key, false).await.unwrap().removed);
-    assert_eq!(directory.get(&id).await, Err(DirectoryError::NotFound));
     Ok(())
 }

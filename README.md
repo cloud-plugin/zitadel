@@ -92,14 +92,20 @@ Ordinary provisioning is unchanged.
 
 ### Removal and limits
 
-- Before **every** removal, call `CheckOrganizationAccountInvitations` on
-  the target provider and require `removal_guard: true`. Older providers
-  ignore field 3 and can delete the whole organization without checking.
-  Keep all replicas on a guarded version before enabling removals.
-- Removal targets only the derived organization. Any account other than
-  the derived invitee, including a machine or an unverified human, blocks
-  removal with `FAILED_PRECONDITION` and `spitzli-reason=foreign_account`.
-  Even staff approval cannot override this. Resolve it manually in Zitadel.
+Removal can delete **only the invited user**. The provider sends
+`DELETE /v2/users/{subject}` with the HMAC-derived subject. It never uses an
+ID taken from a listing as the target, deletes an organization or reactivates
+one. Foreign accounts cannot be deleted by this operation, even if a scan
+misses them.
+
+- Before **every** removal, call `CheckOrganizationAccountInvitations` and
+  require `removal_guard: true`. Upgrade every replica to this version.
+  Earlier guarded releases also advertise this capability but can still
+  delete entire organizations.
+- Any foreign account in the derived organization, including an unverified
+  human, or any machine account blocks removal before any write with
+  `FAILED_PRECONDITION` and `spitzli-reason=foreign_account`. Staff approval
+  cannot override this. Resolve it manually in Zitadel.
 - For the derived invitee, a verified email or phone, password change, IdP
   link, passkey or registered authentication method (including MFA) blocks
   removal with `FAILED_PRECONDITION` and `spitzli-reason=verified_account`.
@@ -107,52 +113,33 @@ Ordinary provisioning is unchanged.
   `allow_verified_accounts` only after recording an explicit staff decision
   for this invitee. The provider logs the request ID, derived organization
   ID, override flag and outcome.
-- Removal has a 20-second deadline including the mutex wait. The provider
-  first checks the active organization, its users and the derived subject
-  (including credentials). Failed or incomplete guard reads and less than
-  12 seconds remaining before deactivation return `UNAVAILABLE` with
-  `spitzli-reason=removal_read_unavailable` without writing. The budget
-  allows five seconds each for deactivation and deletion or recovery,
-  plus at least two seconds for the recheck.
-- After `POST /v2/organizations/{id}/deactivate`, the provider scans users,
-  waits 250 ms, checks for the inactive state, checks credentials and
-  fetches the derived subject directly, then scans users again immediately
-  before DELETE. All three scans must agree on account IDs (at most 50
-  pages each). The [4.21 user lookup](https://github.com/zitadel/zitadel/blob/v4.21.0/internal/api/grpc/user/v2/user_query.go)
-  requests a [best-effort projection update](https://github.com/zitadel/zitadel/blob/v4.21.0/internal/query/user.go).
-  Deactivation returned a change date and the user list a timestamp, with
-  no shared sequence to prove the list was current.
-- A failed recheck triggers `POST /v2/organizations/{id}/activate` before
-  returning a verified or foreign account refusal. A read failure after
-  deactivation, failed recovery, ambiguous write or unconfirmed DELETE
-  returns `ABORTED`. Core must retain the lease. A definite DELETE rejection
-  also triggers activation. The provider never races an ambiguous DELETE
-  with activation. After an interruption or lost response the organization
-  may remain inactive. Inspect it manually before retrying. An already
-  inactive organization returns `ABORTED` without changing its state.
-
-**Limits verified on disposable Zitadel 4.21.0.** A new password session
-(`POST /v2/sessions`) succeeded while active and failed with
-`Errors.User.NotActive` while inactive. This does not establish revocation
-of existing sessions. While inactive, the instance admin could still
-verify an email with its code, create both human and machine users and
-add a project grant to a user. Deactivation is not a write lock.
-
-Zitadel has no atomic check-and-delete. Projection lag can hide changes
-from every read. A new account or email verification can still commit
-between the final post-deactivation scan and the unconditional DELETE.
-Credentials can change after their individual checks. Use dedicated tenant
-organizations and prevent other writers during removal where possible.
-
-- A confirmed deletion returns `removed: true`. If the organization is absent
-  after about 850 ms of visibility retries, removal returns `removed: false`,
-  including when creation never happened or a previous delete response was
-  lost. Transport failures remain retryable. Projection lag beyond the wait
-  can produce false absence. If an invite for this key may still commit,
-  treat this result as a snapshot and retry removal later.
-- A new invitation after removal reuses both IDs. Core must serialize
-  operations for the same key and suppress stale removals after success.
-  An old remove request cannot distinguish a newly created organization.
+- The 20-second deadline includes the mutex wait. Before writing, the
+  provider scans users twice (up to 50 pages per scan), waits 250 ms
+  between scans and checks the derived subject directly, including owner
+  and credentials. Failed, inconsistent or incomplete reads and less than
+  12 seconds left after preflight return `UNAVAILABLE` with
+  `spitzli-reason=removal_read_unavailable` without writing.
+- Both success outcomes return the key-derived organization ID. A confirmed
+  user deletion returns `removed: true`. An absent invitee returns
+  `removed: false`, including a retry after deletion. An unknown user
+  DELETE outcome returns `ABORTED` so Core retains the lease. Projection
+  lag can cause false absence. Retry if an earlier invitation may still
+  commit.
+- After deletion or observed absence, the provider rechecks membership in
+  the retained organization. It logs and leaves the organization unchanged
+  if users remain. It deactivates an active, empty organization and skips
+  deactivation if already inactive. Cleanup is best effort. A failed
+  rescan or deactivation logs a warning and leaves the user result intact.
+  An empty organization may remain active. A later removal can retry cleanup.
+- Empty deactivated organizations and their metadata remain in Zitadel by
+  design. Reusing the key cannot reactivate one. Core must serialize
+  operations for a key and suppress stale removals after success.
+- Zitadel has no atomic check-and-delete. An invitee can verify or register
+  credentials between the corresponding check and DELETE, or projection
+  lag can hide the change. Revoking the invitation can then delete that
+  invitee's own account. A user joining after the empty scan or hidden by
+  lag can have their organization deactivated, but their account survives.
+  On disposable 4.21.0, deactivation blocked new password sessions.
 - Replicas are supported, but route **all invitations and removals through
   one provider process**. The mutex only serializes operations within that
   process. Other writers can race the checks. Zitadel has no atomic
@@ -181,10 +168,10 @@ reuse the settings credential.
 | Feature | Instance role | Permissions used |
 | --- | --- | --- |
 | Directory read | `IAM_USER_MANAGER` | `org.global.read`, `user.global.read` |
-| Provisioning, invitations, removal | `IAM_ORG_MANAGER` | `org.create`, `org.write`, `org.delete`, `org.global.read`, `user.write`, `user.delete`, `user.global.read` |
+| Provisioning, invitations, removal | `IAM_ORG_MANAGER` | `org.create`, `org.write`, `org.global.read`, `user.write`, `user.delete`, `user.global.read` |
 
 The removal guard requires **instance-wide** `user.global.read`. A partial
-view of users can hide accounts that would be deleted. The directory
+view can hide accounts that should block removal. The directory
 credential must also be able to read the invitee's IdP links, passkeys and
 authentication methods through the v2 API. A denied read blocks deletion.
 
