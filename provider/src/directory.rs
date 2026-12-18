@@ -64,12 +64,16 @@ static INVITATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 const USERS: &str = "/v2/users";
 const MAX_REMOVAL_PAGES: usize = 50;
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+// Budget one HTTP timeout each for deactivation and DELETE (or recovery),
+// plus at least two seconds for the bounded guard.
+const MIN_FENCE_TIME: Duration = Duration::from_secs(12);
 const INVITATION_TIMEOUT: Duration = Duration::from_secs(20);
 
 enum Operation {
     Read,
     Write,
-    InvitationWrite(Instant),
+    TimedWrite(Instant),
 }
 
 #[derive(Clone)]
@@ -127,7 +131,7 @@ impl Directory {
         };
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
+            .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()?;
@@ -173,7 +177,7 @@ impl Directory {
             }
         };
         // A ready future may keep running in the same poll past timeout_at.
-        if let Operation::InvitationWrite(deadline) = operation
+        if let Operation::TimedWrite(deadline) = operation
             && Instant::now() >= deadline
         {
             return Err(DirectoryError::Uncertain);
@@ -229,6 +233,10 @@ impl Directory {
     }
 
     pub async fn get(&self, external_id: &str) -> Result<ExternalOrganization, DirectoryError> {
+        organization(&self.organization_record(external_id).await?)
+    }
+
+    async fn organization_record(&self, external_id: &str) -> Result<Value, DirectoryError> {
         if !safe_id(external_id) {
             return Err(DirectoryError::Invalid);
         }
@@ -240,9 +248,10 @@ impl Directory {
                 "details",
             )
             .await?;
-        match found.as_slice() {
-            [] => Err(DirectoryError::NotFound),
-            [item] if item["id"] == external_id => organization(item),
+        let mut records = found.into_iter();
+        match (records.next(), records.next()) {
+            (None, _) => Err(DirectoryError::NotFound),
+            (Some(item), None) if item["id"] == external_id => Ok(item),
             _ => Err(DirectoryError::Protocol),
         }
     }
@@ -476,7 +485,7 @@ impl Directory {
                         Method::POST,
                         "/v2/organizations",
                         Some(&json!({"organizationId":&organization_id,"name":name})),
-                        Operation::InvitationWrite(deadline),
+                        Operation::TimedWrite(deadline),
                     )
                     .await;
                 match created {
@@ -516,7 +525,7 @@ impl Directory {
                             "email": {"email": email, "returnCode": {}},
                         },
                     })),
-                    Operation::InvitationWrite(deadline),
+                    Operation::TimedWrite(deadline),
                 )
                 .await;
             let ambiguous = match created {
@@ -566,7 +575,7 @@ impl Directory {
                     Method::POST,
                     &format!("{path}/invite_code"),
                     Some(&json!({"sendCode": send})),
-                    Operation::InvitationWrite(deadline),
+                    Operation::TimedWrite(deadline),
                 )
                 .await?;
             }
@@ -674,7 +683,7 @@ impl Directory {
                 "key":format!("{MARKER}{}",uuid::Uuid::new_v4()),
                 "value":BASE64.encode(derivation.marker(key,id,inputs)),
             }]})),
-            Operation::InvitationWrite(deadline),
+            Operation::TimedWrite(deadline),
         )
         .await
         .map_err(|error| match error {
@@ -797,19 +806,16 @@ impl Directory {
         Ok(false)
     }
 
-    async fn check_removal(
+    async fn check_invitee(
         &self,
         id: &str,
         subject: &str,
         allow_verified: bool,
+        listed: bool,
     ) -> Result<(), DirectoryError> {
-        let first = self.removal_users(id, subject, allow_verified).await?;
-        // Give the search projection time to catch up with late invite writes.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if first.contains(subject) && self.has_credentials(subject).await? && !allow_verified {
+        if listed && self.has_credentials(subject).await? && !allow_verified {
             return Err(DirectoryError::VerifiedAccount);
         }
-        let last = self.removal_users(id, subject, allow_verified).await?;
         // The derived subject is known even if Core never received the invite result.
         match self
             .request(
@@ -831,14 +837,34 @@ impl Directory {
                 if protected_invitee(user)? && !allow_verified {
                     return Err(DirectoryError::VerifiedAccount);
                 }
-                if !last.contains(subject) {
+                if !listed {
                     return Err(DirectoryError::Unavailable);
                 }
             }
-            Err(DirectoryError::NotFound) if !last.contains(subject) => {}
+            Err(DirectoryError::NotFound) if !listed => {}
             _ => return Err(DirectoryError::Unavailable),
         }
-        if first != last {
+        Ok(())
+    }
+
+    async fn recheck_removal(
+        &self,
+        id: &str,
+        subject: &str,
+        allow_verified: bool,
+        previously_listed: bool,
+    ) -> Result<(), DirectoryError> {
+        let first = self.removal_users(id, subject, allow_verified).await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if self.organization_record(id).await?["state"] != "ORGANIZATION_STATE_INACTIVE" {
+            return Err(DirectoryError::Unavailable);
+        }
+        // In 4.21 GetUserByID triggers a best-effort projection update.
+        // List again afterwards to catch other accounts made visible by it.
+        self.check_invitee(id, subject, allow_verified, first.contains(subject))
+            .await?;
+        let last = self.removal_users(id, subject, allow_verified).await?;
+        if first != last || first.contains(subject) != previously_listed {
             return Err(DirectoryError::Unavailable);
         }
         Ok(())
@@ -857,25 +883,129 @@ impl Directory {
         provisioning_key: &str,
         allow_verified_accounts: bool,
     ) -> Result<OrganizationAccountRemoval, DirectoryError> {
+        self.remove_until(
+            provisioning_key,
+            allow_verified_accounts,
+            Instant::now() + INVITATION_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn remove_until(
+        &self,
+        provisioning_key: &str,
+        allow_verified_accounts: bool,
+        deadline: Instant,
+    ) -> Result<OrganizationAccountRemoval, DirectoryError> {
         let derivation = self.invitations.as_ref().ok_or(DirectoryError::Forbidden)?;
         let id = self.removal_organization_id(provisioning_key)?;
-        let _serialized = INVITATION_LOCK.lock().await;
-        let removed = match self.wait_for_organization(&id).await {
-            Ok(_) => {
-                let subject = derivation.subject(self.origin.as_str(), provisioning_key);
-                self.check_removal(&id, &subject, allow_verified_accounts)
-                    .await?;
-                // No conditional DELETE in Zitadel. Verification can still race this write.
-                self.delete_organization(&id).await?;
-                true
+        let subject = derivation.subject(self.origin.as_str(), provisioning_key);
+        let _serialized = tokio::time::timeout_at(deadline, INVITATION_LOCK.lock())
+            .await
+            .map_err(|_| DirectoryError::Unavailable)?;
+        let preflight = async {
+            match self.wait_for_organization(&id).await {
+                Err(DirectoryError::NotFound) => return Ok(None),
+                // Never activate an organization disabled by someone else.
+                Ok(org) if !org.active => return Err(DirectoryError::Uncertain),
+                Ok(_) => {}
+                Err(error) => return Err(error),
             }
-            Err(DirectoryError::NotFound) => false,
-            Err(error) => return Err(error),
+            let users = self
+                .removal_users(&id, &subject, allow_verified_accounts)
+                .await?;
+            let listed = users.contains(&subject);
+            self.check_invitee(&id, &subject, allow_verified_accounts, listed)
+                .await?;
+            Ok(Some(listed))
         };
+        let present = tokio::time::timeout_at(deadline, preflight)
+            .await
+            .map_err(|_| DirectoryError::Unavailable)??;
+        if let Some(listed) = present {
+            if deadline.saturating_duration_since(Instant::now()) < MIN_FENCE_TIME {
+                return Err(DirectoryError::Unavailable);
+            }
+            tokio::time::timeout_at(
+                deadline,
+                self.fenced_delete(&id, &subject, allow_verified_accounts, listed, deadline),
+            )
+            .await
+            .map_err(|_| {
+                tracing::error!(
+                    organization_id = id,
+                    "Zitadel removal timed out after starting deactivation"
+                );
+                DirectoryError::Uncertain
+            })??;
+        }
+        let removed = present.is_some();
         Ok(OrganizationAccountRemoval {
             external_organization_id: id,
             removed,
         })
+    }
+
+    async fn fenced_delete(
+        &self,
+        id: &str,
+        subject: &str,
+        allow_verified: bool,
+        listed: bool,
+        deadline: Instant,
+    ) -> Result<(), DirectoryError> {
+        let set_active = async |active: bool| {
+            let action = if active { "activate" } else { "deactivate" };
+            let response = self
+                .request(
+                    Method::POST,
+                    &format!("/v2/organizations/{id}/{action}"),
+                    None,
+                    Operation::TimedWrite(deadline),
+                )
+                .await?;
+            if !response["changeDate"]
+                .as_str()
+                .is_some_and(|date| !date.is_empty())
+            {
+                return Err(DirectoryError::Uncertain);
+            }
+            Ok(())
+        };
+        set_active(false)
+            .await
+            .map_err(|_| DirectoryError::Uncertain)?;
+
+        let cutoff = deadline - REQUEST_TIMEOUT;
+        let guard = tokio::time::timeout_at(
+            cutoff,
+            self.recheck_removal(id, subject, allow_verified, listed),
+        )
+        .await;
+        let refusal = match guard {
+            Ok(Ok(())) if Instant::now() < cutoff => {
+                match self.delete_organization(id, deadline).await {
+                    // Never race an in-flight or unconfirmed DELETE with activation.
+                    result @ (Ok(()) | Err(DirectoryError::Uncertain)) => return result,
+                    Err(error) => error,
+                }
+            }
+            Ok(Err(error @ (DirectoryError::VerifiedAccount | DirectoryError::ForeignAccount))) => {
+                error
+            }
+            // Only preflight failures can carry the definite no-write reason.
+            _ => DirectoryError::Uncertain,
+        };
+        if let Err(error) = set_active(true).await {
+            tracing::error!(
+                organization_id = id,
+                ?error,
+                ?refusal,
+                "Failed to reactivate Zitadel organization after removal stopped"
+            );
+            return Err(DirectoryError::Uncertain);
+        }
+        Err(refusal)
     }
 
     async fn wait_for_organization(
@@ -892,12 +1022,12 @@ impl Directory {
         Err(DirectoryError::NotFound)
     }
 
-    async fn delete_organization(&self, id: &str) -> Result<(), DirectoryError> {
+    async fn delete_organization(&self, id: &str, deadline: Instant) -> Result<(), DirectoryError> {
         self.request(
             Method::DELETE,
             &format!("/v2/organizations/{id}"),
             None,
-            Operation::Write,
+            Operation::TimedWrite(deadline),
         )
         .await
         .map_err(|error| match error {
@@ -1314,6 +1444,9 @@ mod tests {
     #[derive(Default)]
     struct Mock {
         organizations: HashMap<String, String>,
+        inactive: HashSet<String>,
+        calls: Vec<&'static str>,
+        on_deactivate: Option<fn(&mut Mock)>,
         metadata: HashMap<String, HashMap<String, String>>,
         users: HashMap<String, Value>,
         creates: usize,
@@ -1335,6 +1468,7 @@ mod tests {
 
     impl Mock {
         fn fault(&mut self, operation: &'static str) -> Result<bool, Status> {
+            self.calls.push(operation);
             match self.faults.get_mut(operation).and_then(VecDeque::pop_front) {
                 Some(Fault::Refuse(status)) => Err(status),
                 Some(Fault::Lose) => Ok(true),
@@ -1400,9 +1534,14 @@ mod tests {
         let id = body["queries"][0]["idQuery"]["id"].as_str().unwrap();
         let mut mock = mock.lock().unwrap();
         let visible = mock.seen(id);
+        let state = if mock.inactive.contains(id) {
+            "ORGANIZATION_STATE_INACTIVE"
+        } else {
+            "ORGANIZATION_STATE_ACTIVE"
+        };
         Json(match mock.organizations.get(id).filter(|_| visible) {
             Some(name) => json!({"details":{},"result":[
-                {"id":id,"name":name,"state":"ORGANIZATION_STATE_ACTIVE"}]}),
+                {"id":id,"name":name,"state":state}]}),
             None => json!({"details":{}}),
         })
     }
@@ -1430,9 +1569,27 @@ mod tests {
         Ok(Json(json!({"organizationId": id})))
     }
 
+    async fn deactivate(State(mock): Shared, Route(id): Route<String>) -> Reply {
+        let mut mock = mock.lock().unwrap();
+        let lost = mock.fault("deactivate")?;
+        assert!(mock.inactive.insert(id));
+        if let Some(change) = mock.on_deactivate.take() {
+            change(&mut mock);
+        }
+        answer(lost, json!({"changeDate":"2026-01-01T00:00:00Z"}))
+    }
+
+    async fn activate(State(mock): Shared, Route(id): Route<String>) -> Reply {
+        let mut mock = mock.lock().unwrap();
+        let lost = mock.fault("activate")?;
+        assert!(mock.inactive.remove(&id));
+        answer(lost, json!({"changeDate":"2026-01-01T00:00:00Z"}))
+    }
+
     async fn delete_organization(State(mock): Shared, Route(id): Route<String>) -> Reply {
         let mut mock = mock.lock().unwrap();
         let lost = mock.fault("delete")?;
+        assert!(mock.inactive.remove(&id));
         mock.organizations.remove(&id).ok_or(Status::NOT_FOUND)?;
         for key in mock.metadata.remove(&id).unwrap_or_default().into_keys() {
             mock.stale.insert((id.clone(), key));
@@ -1629,6 +1786,8 @@ mod tests {
                 "/v2/organizations/{id}",
                 axum::routing::delete(delete_organization),
             )
+            .route("/v2/organizations/{id}/deactivate", post(deactivate))
+            .route("/v2/organizations/{id}/activate", post(activate))
             .route("/v2/organizations/{id}/metadata", post(set_metadata))
             .route(
                 "/v2/organizations/{id}/metadata/search",
@@ -2172,14 +2331,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removal_checks_again_while_inactive_then_deletes() {
+        let (state, _, directory) = zitadel().await;
+        directory.invite_account(&invite(KEY)).await.unwrap();
+        state.lock().unwrap().calls.clear();
+        assert!(directory.remove_account(KEY, false).await.unwrap().removed);
+        assert_eq!(
+            state.lock().unwrap().calls,
+            [
+                "users",
+                "credentials",
+                "credentials",
+                "credentials",
+                "user",
+                "deactivate",
+                "users",
+                "credentials",
+                "credentials",
+                "credentials",
+                "user",
+                "users",
+                "delete"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn short_removal_budget_never_writes() {
+        let (state, _, directory) = zitadel().await;
+        directory.invite_account(&invite(KEY)).await.unwrap();
+        state.lock().unwrap().calls.clear();
+        assert_eq!(
+            directory
+                .remove_until(KEY, false, Instant::now() + Duration::from_secs(10))
+                .await,
+            Err(DirectoryError::Unavailable)
+        );
+        assert!(!state.lock().unwrap().calls.contains(&"deactivate"));
+        let _guard = INVITATION_LOCK.lock().await;
+        tokio::time::pause();
+        assert_eq!(
+            directory.remove_account(KEY, false).await,
+            Err(DirectoryError::Unavailable)
+        );
+        assert!(!state.lock().unwrap().calls.contains(&"deactivate"));
+    }
+
+    fn verify_invitee(mock: &mut Mock) {
+        mock.users.values_mut().next().unwrap()["human"]["email"]["isVerified"] = json!(true);
+    }
+
+    #[tokio::test]
+    async fn late_verification_restores_before_refusal_unless_overridden() {
+        for allow in [false, true] {
+            let (state, _, directory) = zitadel().await;
+            directory.invite_account(&invite(KEY)).await.unwrap();
+            state.lock().unwrap().on_deactivate = Some(verify_invitee);
+            let result = directory.remove_account(KEY, allow).await;
+            let mock = state.lock().unwrap();
+            if allow {
+                assert!(result.unwrap().removed);
+            } else {
+                assert_eq!(result, Err(DirectoryError::VerifiedAccount));
+                assert!(mock.calls.ends_with(&["deactivate", "users", "activate"]));
+                assert_eq!(mock.users.len(), 1);
+            }
+            assert!(mock.inactive.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reactivation_is_uncertain_and_retry_leaves_inactive_org_alone() {
+        let (state, _, directory) = zitadel().await;
+        directory.invite_account(&invite(KEY)).await.unwrap();
+        {
+            let mut mock = state.lock().unwrap();
+            mock.on_deactivate = Some(verify_invitee);
+            mock.fail("activate", Fault::Refuse(Status::FORBIDDEN));
+        }
+        for allow in [false, true] {
+            assert_eq!(
+                directory.remove_account(KEY, allow).await,
+                Err(DirectoryError::Uncertain)
+            );
+        }
+        let mock = state.lock().unwrap();
+        assert!(mock.calls.ends_with(&["deactivate", "users", "activate"]));
+        assert_eq!(mock.inactive.len(), 1);
+        assert_eq!(mock.users.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recheck_cutoff_reserves_time_for_activation() {
+        let (state, _, directory) = zitadel().await;
+        let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
+        let deadline = Instant::now() + REQUEST_TIMEOUT + Duration::from_millis(100);
+        assert_eq!(
+            directory
+                .fenced_delete(
+                    &invitee.external_organization_id,
+                    &invitee.subject,
+                    false,
+                    true,
+                    deadline
+                )
+                .await,
+            Err(DirectoryError::Uncertain)
+        );
+        let mock = state.lock().unwrap();
+        assert!(mock.calls.ends_with(&["activate"]));
+        assert!(mock.inactive.is_empty());
+        assert!(!mock.calls.contains(&"delete"));
+    }
+
+    #[tokio::test]
+    async fn failed_recheck_restores_without_reporting_no_write() {
+        let (state, _, directory) = zitadel().await;
+        directory.invite_account(&invite(KEY)).await.unwrap();
+        state.lock().unwrap().on_deactivate =
+            Some(|mock| mock.fail("credentials", Fault::Refuse(Status::FORBIDDEN)));
+        assert_eq!(
+            directory.remove_account(KEY, true).await,
+            Err(DirectoryError::Uncertain)
+        );
+        let mock = state.lock().unwrap();
+        assert!(mock.calls.ends_with(&["credentials", "activate"]));
+        assert!(mock.inactive.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_deactivation_never_deletes_or_blindly_activates() {
+        let (state, _, directory) = zitadel().await;
+        directory.invite_account(&invite(KEY)).await.unwrap();
+        state.lock().unwrap().fail("deactivate", Fault::Lose);
+        assert_eq!(
+            directory.remove_account(KEY, false).await,
+            Err(DirectoryError::Uncertain)
+        );
+        assert!(state.lock().unwrap().calls.ends_with(&["deactivate"]));
+    }
+
+    #[tokio::test]
+    async fn rejected_delete_restores_organization() {
+        let (state, _, directory) = zitadel().await;
+        directory.invite_account(&invite(KEY)).await.unwrap();
+        state
+            .lock()
+            .unwrap()
+            .fail("delete", Fault::Refuse(Status::FORBIDDEN));
+        assert_eq!(
+            directory.remove_account(KEY, false).await,
+            Err(DirectoryError::Forbidden)
+        );
+        let mock = state.lock().unwrap();
+        assert!(mock.calls.ends_with(&["delete", "activate"]));
+        assert!(mock.inactive.is_empty());
+    }
+
+    #[tokio::test]
     async fn machine_joining_between_scans_blocks_staff_removal() {
         let (state, _, directory) = zitadel().await;
         let invitee = directory.invite_account(&invite(KEY)).await.unwrap();
         {
             let mut mock = state.lock().unwrap();
             let first = mock.users[&invitee.subject].clone();
-            mock.pages
-                .push_back((0, json!({"details":{"totalResult":"1"},"result":[first]})));
+            // The preflight and first inactive scan both miss the machine.
+            let page = (0, json!({"details":{"totalResult":"1"},"result":[first]}));
+            mock.pages.extend([page.clone(), page]);
             mock.users.insert("machine".into(), json!({
                 "userId":"machine","details":{"resourceOwner":invitee.external_organization_id},"machine":{}
             }));
@@ -2192,6 +2510,12 @@ mod tests {
         }
         let mock = state.lock().unwrap();
         assert_eq!(mock.users.len(), 2);
+        assert!(
+            mock.calls
+                .windows(3)
+                .any(|w| w == ["user", "users", "activate"])
+        );
+        assert!(mock.inactive.is_empty());
         assert!(
             mock.organizations
                 .contains_key(&invitee.external_organization_id)

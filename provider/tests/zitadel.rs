@@ -575,3 +575,114 @@ async fn remote_provider_round_trip() -> anyhow::Result<()> {
     task.abort();
     result
 }
+
+#[tokio::test]
+#[ignore = "requires disposable local Zitadel 4.21 with an instance admin PAT"]
+async fn removal_fence() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use zitadel_identity_provider::directory::DirectoryError;
+
+    let origin = url::Url::parse(&std::env::var("SPITZLI_IDENTITY_FIXTURE_ORIGIN")?)?;
+    assert_eq!(origin.host_str(), Some("127.0.0.1"));
+    let token_file = PathBuf::from(std::env::var("SPITZLI_IDENTITY_FIXTURE_TOKEN_FILE")?);
+    let pat = zeroize::Zeroizing::new(std::fs::read_to_string(&token_file)?);
+    let secret = tempfile::NamedTempFile::new()?;
+    std::fs::write(secret.path(), uuid::Uuid::new_v4().simple().to_string())?;
+    let directory = Directory::open(
+        origin.clone(),
+        DirectoryConfig {
+            token_file,
+            allow_provisioning: true,
+            invitation_application_name: Some("Removal test".into()),
+            invitation_url_template: None,
+            invitation_secret_file: Some(secret.path().into()),
+        },
+    )?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let key = format!("organization-invite-{nonce}");
+    let invite = directory
+        .invite_account(&InviteOrganizationAccountRequest {
+            provisioning_key: key.clone(),
+            organization_name: format!("Removal {nonce}"),
+            email: format!("{nonce}@example.test"),
+            given_name: "Removal".into(),
+            family_name: "Test".into(),
+            context: Some(context()),
+            send_invitation: false,
+        })
+        .await
+        .unwrap();
+    let id = invite.external_organization_id;
+    let wait_for_state = async |active: bool| -> anyhow::Result<()> {
+        for _ in 0..100 {
+            if directory.get(&id).await.unwrap().active == active {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("organization state did not converge");
+    };
+    wait_for_state(true).await?;
+    let add_machine = async {
+        wait_for_state(false).await?;
+        let created: Value = client
+            .post(origin.join("/v2/users/new")?)
+            .bearer_auth(pat.trim())
+            .json(&serde_json::json!({
+                "organizationId": id, "username": format!("late-{nonce}"),
+                "machine": {"name": "Late machine"}
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok::<_, anyhow::Error>(
+            created["id"]
+                .as_str()
+                .context("missing machine ID")?
+                .to_owned(),
+        )
+    };
+    let (result, machine) = tokio::join!(directory.remove_account(&key, true), add_machine);
+    let machine_url = origin.join(&format!("/v2/users/{}", machine?))?;
+    assert_eq!(result, Err(DirectoryError::ForeignAccount));
+    wait_for_state(true).await?;
+    directory.account(&invite.subject).await.unwrap();
+    client
+        .get(machine_url.clone())
+        .bearer_auth(pat.trim())
+        .send()
+        .await?
+        .error_for_status()?;
+    client
+        .delete(machine_url.clone())
+        .bearer_auth(pat.trim())
+        .send()
+        .await?
+        .error_for_status()?;
+    // The command can return while the user projection still contains the machine.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = client
+                .get(machine_url.clone())
+                .bearer_auth(pat.trim())
+                .send()
+                .await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok::<_, reqwest::Error>(());
+            }
+            response.error_for_status()?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    assert!(directory.remove_account(&key, false).await.unwrap().removed);
+    assert_eq!(directory.get(&id).await, Err(DirectoryError::NotFound));
+    Ok(())
+}

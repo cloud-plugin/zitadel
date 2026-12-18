@@ -107,15 +107,43 @@ Ordinary provisioning is unchanged.
   `allow_verified_accounts` only after recording an explicit staff decision
   for this invitee. The provider logs the request ID, derived organization
   ID, override flag and outcome.
-- The provider scans users twice (at most 50 pages per scan) and checks the
-  derived subject directly before deletion, even when Core lacks the subject.
-  Failed, inconsistent or incomplete reads, including exceeding the page
-  limit, stop the operation before any write with `UNAVAILABLE` and
-  `spitzli-reason=removal_read_unavailable`. If a deletion may have committed,
-  a failed confirmation returns `ABORTED` (uncertain outcome).
-  Zitadel has no atomic check-and-delete. Projection lag can hide a change
-  from both scans, and a user can join or verify between the final check
-  and deletion. Use dedicated organizations only for the corresponding tenant.
+- Removal has a 20-second deadline including the mutex wait. The provider
+  first checks the active organization, its users and the derived subject
+  (including credentials). Failed or incomplete guard reads and less than
+  12 seconds remaining before deactivation return `UNAVAILABLE` with
+  `spitzli-reason=removal_read_unavailable` without writing. The budget
+  allows five seconds each for deactivation and deletion or recovery,
+  plus at least two seconds for the recheck.
+- After `POST /v2/organizations/{id}/deactivate`, the provider scans users,
+  waits 250 ms, checks for the inactive state, checks credentials and
+  fetches the derived subject directly, then scans users again immediately
+  before DELETE. All three scans must agree on account IDs (at most 50
+  pages each). The [4.21 user lookup](https://github.com/zitadel/zitadel/blob/v4.21.0/internal/api/grpc/user/v2/user_query.go)
+  requests a [best-effort projection update](https://github.com/zitadel/zitadel/blob/v4.21.0/internal/query/user.go).
+  Deactivation returned a change date and the user list a timestamp, with
+  no shared sequence to prove the list was current.
+- A failed recheck triggers `POST /v2/organizations/{id}/activate` before
+  returning a verified or foreign account refusal. A read failure after
+  deactivation, failed recovery, ambiguous write or unconfirmed DELETE
+  returns `ABORTED`. Core must retain the lease. A definite DELETE rejection
+  also triggers activation. The provider never races an ambiguous DELETE
+  with activation. After an interruption or lost response the organization
+  may remain inactive. Inspect it manually before retrying. An already
+  inactive organization returns `ABORTED` without changing its state.
+
+**Limits verified on disposable Zitadel 4.21.0.** A new password session
+(`POST /v2/sessions`) succeeded while active and failed with
+`Errors.User.NotActive` while inactive. This does not establish revocation
+of existing sessions. While inactive, the instance admin could still
+verify an email with its code, create both human and machine users and
+add a project grant to a user. Deactivation is not a write lock.
+
+Zitadel has no atomic check-and-delete. Projection lag can hide changes
+from every read. A new account or email verification can still commit
+between the final post-deactivation scan and the unconditional DELETE.
+Credentials can change after their individual checks. Use dedicated tenant
+organizations and prevent other writers during removal where possible.
+
 - A confirmed deletion returns `removed: true`. If the organization is absent
   after about 850 ms of visibility retries, removal returns `removed: false`,
   including when creation never happened or a previous delete response was
