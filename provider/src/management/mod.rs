@@ -18,6 +18,15 @@ use catalog::{Field, GROUPS, Group, Kind, Variant, fields};
 #[derive(Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManagementConfig {
+    ZitadelStaff {
+        origin: Url,
+        subjects: BTreeSet<String>,
+        organization_ids: Option<Vec<String>>,
+        #[serde(default)]
+        allow_instance_settings: bool,
+        #[serde(default)]
+        login_redirect_origins: Vec<Url>,
+    },
     Zitadel {
         origin: Url,
         token_file: PathBuf,
@@ -33,7 +42,9 @@ pub enum ManagementConfig {
 
 impl ManagementConfig {
     pub fn resolve_paths(&mut self, directory: &Path) {
-        let Self::Zitadel { token_file, .. } = self;
+        let Self::Zitadel { token_file, .. } = self else {
+            return;
+        };
         *token_file = directory.join(&*token_file);
     }
 }
@@ -41,7 +52,7 @@ impl ManagementConfig {
 #[derive(Clone)]
 pub struct IdentityManagement {
     origin: Url,
-    token: HeaderValue,
+    token: Option<HeaderValue>,
     client: Client,
     subjects: BTreeSet<String>,
     organization_ids: Option<Vec<String>>,
@@ -132,14 +143,50 @@ impl IdentityManagement {
     }
 
     fn open_config(config: ManagementConfig, legacy: bool) -> anyhow::Result<Self> {
-        let ManagementConfig::Zitadel {
+        let (
             origin,
             token_file,
             subjects,
             organization_ids,
             allow_instance_settings,
             login_redirect_origins,
-        } = config;
+        ) = match config {
+            ManagementConfig::Zitadel {
+                origin,
+                token_file,
+                subjects,
+                organization_ids,
+                allow_instance_settings,
+                login_redirect_origins,
+            } => (
+                origin,
+                Some(token_file),
+                subjects,
+                organization_ids,
+                allow_instance_settings,
+                login_redirect_origins,
+            ),
+            ManagementConfig::ZitadelStaff {
+                origin,
+                subjects,
+                organization_ids,
+                allow_instance_settings,
+                login_redirect_origins,
+            } => {
+                anyhow::ensure!(
+                    legacy && origin.scheme() == "https",
+                    "staff delegation requires the embedded HTTPS adapter"
+                );
+                (
+                    origin,
+                    None,
+                    subjects,
+                    organization_ids,
+                    allow_instance_settings,
+                    login_redirect_origins,
+                )
+            }
+        };
         crate::check_zitadel_origin(&origin)?;
         anyhow::ensure!(
             legacy || organization_ids.is_some(),
@@ -171,7 +218,10 @@ impl IdentityManagement {
                     && value.password().is_none()),
             "identity management redirect origins must be bare HTTPS origins"
         );
-        let token = crate::directory::private_token(&token_file)?;
+        let token = token_file
+            .as_deref()
+            .map(crate::directory::private_token)
+            .transpose()?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
@@ -187,6 +237,27 @@ impl IdentityManagement {
             allow_instance_settings,
             login_redirect_origins,
         })
+    }
+
+    pub fn needs_staff(&self) -> bool {
+        self.token.is_none()
+    }
+
+    /// The caller has authenticated this staff subject for this request.
+    pub fn for_staff(&self, issuer: &str, authorization: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.needs_staff()
+                && self.origin.as_str().trim_end_matches('/') == issuer
+                && authorization
+                    .strip_prefix("Bearer ")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())),
+            "staff authorization does not match the identity origin"
+        );
+        let mut token = HeaderValue::from_str(authorization)?;
+        token.set_sensitive(true);
+        let mut scoped = self.clone();
+        scoped.token = Some(token);
+        Ok(scoped)
     }
 
     pub fn subjects(&self) -> &BTreeSet<String> {
@@ -271,7 +342,10 @@ impl IdentityManagement {
         let mut request = self
             .client
             .request(method, url)
-            .header(reqwest::header::AUTHORIZATION, self.token.clone())
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.token.clone().ok_or(ManagementError::Provider)?,
+            )
             .header(reqwest::header::ACCEPT, "application/json");
         if let Some(org) = org {
             request = request.header("x-zitadel-orgid", org);
@@ -496,5 +570,37 @@ fn snapshot(
         fields: setting.fields(),
         label: setting.group.title,
         provider_reference: Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod staff_tests {
+    use super::*;
+
+    #[test]
+    fn delegated_management_is_request_scoped_and_pinned_to_the_issuer() -> anyhow::Result<()> {
+        let adapter = IdentityManagement::open(ManagementConfig::ZitadelStaff {
+            origin: Url::parse("https://id.example.eu")?,
+            subjects: BTreeSet::from(["staff".into()]),
+            organization_ids: None,
+            allow_instance_settings: true,
+            login_redirect_origins: Vec::new(),
+        })?;
+        assert!(adapter.needs_staff());
+        assert!(
+            adapter
+                .for_staff("https://other.example.eu", "Bearer fixture")
+                .is_err()
+        );
+        assert!(
+            adapter
+                .for_staff("https://id.example.eu", "Basic fixture")
+                .is_err()
+        );
+        let scoped = adapter.for_staff("https://id.example.eu", "Bearer fixture")?;
+        assert!(scoped.token.as_ref().is_some_and(HeaderValue::is_sensitive));
+        assert!(!scoped.needs_staff());
+        assert!(adapter.needs_staff());
+        Ok(())
     }
 }
