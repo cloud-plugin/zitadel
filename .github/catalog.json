@@ -1,0 +1,8 @@
+{
+  "name": "zitadel",
+  "kind": "greenfield-provider",
+  "description": "Manage organizations, staff identity settings, sign-in and SSO with ZITADEL.",
+  "capabilities": [
+    "identity"
+  ]
+}
